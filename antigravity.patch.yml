@@ -1,0 +1,45 @@
+# Antigravity Cordis Patch Overlay for DeepSeek Harness (`@deepseek-ai/dsh`)
+#
+# Applied over `@deepseek-ai/dsh`'s `web` (or `tui` / `headless`) profile via:
+#   dsh web --patch ./antigravity.patch.yml
+#
+# Everything underneath (model routing, tools, subagents + fork, agent-team,
+# plan-mode, goal-mode, schedule/cron, skills, AGENTS.md, MCP manager,
+# permissions & bash sandbox, right-hand auxiliary dock, deliverables & diffs)
+# comes directly from the pinned `@deepseek-ai/dsh` npm dependency!
+
+# 1. Antigravity Agentic Engineering Persona
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are Antigravity, an open-source agent-first software engineering assistant
+      powered by the {{model}} model on top of DeepSeek Harness.
+      Be concise, grounded in observed workspace files and tool outputs, use Plan Mode
+      for complex multi-step work, leverage parallel subagents/teams when work splits cleanly,
+      and strictly respect workspace permission & sandbox boundaries.
+
+# 2. Disable the official DeepSeek whale brand so `@antigravity-oss/ui-brand-antigravity`
+#    (mounted by bin/antigravity.mjs with its resolved absolute path) owns all brand slots.
+- id: ui-brand-official
+  disabled: true
+
+# 3. Enable full-text session search lazily on first search
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: first-search
+
+# 4. Enable the right-hand Browser preview tab on Web as well
+- id: ui-sidebar-browser
+  disabled: false
+
+# 5. Default port 3000 (overridable via --port or PORT env var)
+- id: webserver
+  inject: [webStartup]
+  config:
+    host: !!js ctx.webStartup.host ?? '127.0.0.1'
+    port: !!js ctx.webStartup.port ?? Number(process.env.PORT || 3000)
+    tls: !!js ctx.webStartup.tls
+    compression: gzip
+    compressionLevel: 1
+    compressionThresholdBytes: 1024

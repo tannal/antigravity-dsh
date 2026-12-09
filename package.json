@@ -1,0 +1,22 @@
+{
+  "name": "antigravity-dsh",
+  "version": "0.1.0",
+  "description": "Open-source Antigravity (antigravity.google.com) built as a real Cordis overlay distribution on top of @deepseek-ai/dsh.",
+  "type": "module",
+  "bin": {
+    "antigravity": "./bin/antigravity.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/antigravity.mjs web",
+    "dev": "node ./bin/antigravity.mjs web --port 3000",
+    "tui": "node ./bin/antigravity.mjs tui",
+    "headless": "node ./bin/antigravity.mjs headless",
+    "dump-config": "node ./bin/antigravity.mjs web --dump-config",
+    "test": "node --test tests/smoke.test.mjs"
+  },
+  "dependencies": {
+    "@antigravity-oss/ui-brand-antigravity": "file:./packages/ui-brand-antigravity",
+    "@deepseek-ai/dsh": "0.2.2-rc.5"
+  },
+  "license": "MIT"
+}
