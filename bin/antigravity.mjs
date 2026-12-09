@@ -15,6 +15,7 @@ import path from 'node:path';
 import { startRemoteDaemon } from '../src/daemon.mjs';
 import { DSH_BIN, ensureBrandPatch, PATCH_PATH } from '../src/dsh-runner.mjs';
 import { startMissionControlHub } from '../src/hub.mjs';
+import { startRelayServer } from '../src/relay.mjs';
 
 function parseFlagValue(args, flag) {
   const i = args.indexOf(flag);
@@ -22,7 +23,7 @@ function parseFlagValue(args, flag) {
 }
 
 const rawArgs = process.argv.slice(2);
-const knownModes = new Set(['hub', 'daemon', 'single', 'web', 'tui', 'headless', 'sdk', 'acp', 'plugin']);
+const knownModes = new Set(['hub', 'daemon', 'relay', 'single', 'web', 'tui', 'headless', 'sdk', 'acp', 'plugin']);
 const mode = knownModes.has(rawArgs[0] || '') ? rawArgs[0] : 'hub';
 const restArgs = knownModes.has(rawArgs[0] || '') ? rawArgs.slice(1) : rawArgs;
 
@@ -31,24 +32,44 @@ if (mode === 'hub') {
   const portRaw = parseFlagValue(restArgs, '--port');
   const port = portRaw !== undefined ? Number(portRaw) : Number(process.env.PORT || 3000);
   const secret = parseFlagValue(restArgs, '--secret') || process.env.AGY_HUB_SECRET;
+  const relay = parseFlagValue(restArgs, '--relay') || process.env.AGY_RELAY_URL || '';
+  const fleet = parseFlagValue(restArgs, '--fleet') || process.env.AGY_FLEET || 'default';
+  const relayToken = parseFlagValue(restArgs, '--token') || process.env.AGY_RELAY_TOKEN || '';
 
-  const hub = await startMissionControlHub({ host, port, secret });
+  const hub = await startMissionControlHub({ host, port, secret, relay, fleet, relayToken });
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, async () => {
       await hub.stop();
       process.exit(0);
     });
   }
+} else if (mode === 'relay') {
+  const host = parseFlagValue(restArgs, '--host') || process.env.HOST || '0.0.0.0';
+  const portRaw = parseFlagValue(restArgs, '--port');
+  const port = portRaw !== undefined ? Number(portRaw) : Number(process.env.PORT || 8787);
+  const token = parseFlagValue(restArgs, '--token') || parseFlagValue(restArgs, '--secret') || process.env.AGY_RELAY_TOKEN;
+
+  const relay = await startRelayServer({ host, port, token });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, async () => {
+      await relay.stop();
+      process.exit(0);
+    });
+  }
 } else if (mode === 'daemon') {
   const name = parseFlagValue(restArgs, '--name') || os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 28);
   const hub = parseFlagValue(restArgs, '--hub') || process.env.AGY_HUB_URL || '';
+  const relay = parseFlagValue(restArgs, '--relay') || process.env.AGY_RELAY_URL || '';
+  const fleet = parseFlagValue(restArgs, '--fleet') || process.env.AGY_FLEET || 'default';
+  const token = parseFlagValue(restArgs, '--token') || process.env.AGY_RELAY_TOKEN || '';
   const secret = parseFlagValue(restArgs, '--secret') || process.env.AGY_SECRET || '';
-  const host = parseFlagValue(restArgs, '--host') || (hub ? '127.0.0.1' : '0.0.0.0');
+  const hasOutbound = Boolean(hub || relay);
+  const host = parseFlagValue(restArgs, '--host') || (hasOutbound ? '127.0.0.1' : '0.0.0.0');
   const portRaw = parseFlagValue(restArgs, '--port');
-  const port = portRaw !== undefined ? Number(portRaw) : hub ? 0 : 4100;
+  const port = portRaw !== undefined ? Number(portRaw) : hasOutbound ? 0 : 4100;
   const workspace = parseFlagValue(restArgs, '--workspace') || process.cwd();
 
-  const daemon = await startRemoteDaemon({ name, hub, secret, host, port, workspace });
+  const daemon = await startRemoteDaemon({ name, hub, relay, fleet, token, secret, host, port, workspace });
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, async () => {
       await daemon.stop();

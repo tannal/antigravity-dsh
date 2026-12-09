@@ -11,6 +11,7 @@
     "start": "node ./bin/antigravity.mjs hub",
     "dev": "node ./bin/antigravity.mjs hub --port 3000",
     "daemon": "node ./bin/antigravity.mjs daemon",
+    "relay": "node ./bin/antigravity.mjs relay",
     "single": "node ./bin/antigravity.mjs single",
     "tui": "node ./bin/antigravity.mjs tui",
     "headless": "node ./bin/antigravity.mjs headless",

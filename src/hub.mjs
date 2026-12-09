@@ -19,6 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
+import { connectWebSocket } from './ws-connect.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_UI_PATH = path.join(__dirname, 'hub-ui.html');
@@ -39,8 +40,30 @@ export async function startMissionControlHub(opts = {}) {
   const cacheDir = path.join(agyHome, 'cache', 'nodes');
   const fleetFile = path.join(agyHome, 'fleet.json');
   const secretFile = path.join(agyHome, 'hub-secret.txt');
+  const relayFile = path.join(agyHome, 'relay.json');
 
   fs.mkdirSync(cacheDir, { recursive: true });
+
+  // Relay configuration (CLI flags > env vars > persisted relay.json)
+  let relayCfg = {
+    url: opts.relay || process.env.AGY_RELAY_URL || '',
+    fleet: opts.fleet || process.env.AGY_FLEET || 'default',
+    token: opts.relayToken || opts.token || process.env.AGY_RELAY_TOKEN || '',
+  };
+  if (!relayCfg.url && fs.existsSync(relayFile)) {
+    try {
+      const savedRelay = JSON.parse(fs.readFileSync(relayFile, 'utf8'));
+      if (savedRelay?.url) {
+        relayCfg = {
+          url: String(savedRelay.url),
+          fleet: String(savedRelay.fleet || 'default'),
+          token: String(savedRelay.token || ''),
+        };
+      }
+    } catch {
+      // ignore corrupted relay config
+    }
+  }
 
   // Stable pairing secret (overrideable via AGY_HUB_SECRET)
   let hubSecret = opts.secret || process.env.AGY_HUB_SECRET || '';
@@ -143,10 +166,17 @@ export async function startMissionControlHub(opts = {}) {
       secret: hubSecret,
       agyHome,
     },
+    relay: {
+      url: relayCfg.url || '',
+      fleet: relayCfg.fleet || 'default',
+      connected: relayState.connected,
+      hubId: relayState.hubId || null,
+    },
     nodes: [...nodes.values()].map((n) => ({
       id: n.id,
       name: n.name,
       kind: n.kind,
+      transport: n.transport || n.kind,
       online: n.online,
       url: n.url || undefined,
       telemetry: n.telemetry || {},
@@ -168,6 +198,226 @@ export async function startMissionControlHub(opts = {}) {
 
   // Active tunnel connections: nodeId -> { ws, inflight: Map<reqId, ServerResponse> }
   const tunnels = new Map();
+
+  // Outbound connection to Thin Central Control & Relay Server (Tailscale DERP / RustDesk style)
+  const relayState = {
+    ws: null,
+    connected: false,
+    hubId: null,
+    stopped: false,
+    reconnectTimer: null,
+    inflight: new Map(), // reqId -> ServerResponse
+  };
+
+  async function probeP2PDirect(node) {
+    if (!Array.isArray(node.directCandidates) || node.directCandidates.length === 0) return;
+    for (const cand of node.directCandidates) {
+      if (!cand?.url) continue;
+      try {
+        const res = await fetch(`${cand.url}/_agy/info`, {
+          headers: cand.secret ? { 'x-agy-secret': cand.secret } : {},
+          signal: AbortSignal.timeout(1500),
+        });
+        if (res.ok) {
+          node.p2pDirect = { url: cand.url, secret: cand.secret || '', kind: cand.kind || 'lan' };
+          node.transport = 'p2p-direct';
+          broadcastFleet();
+          return;
+        }
+      } catch {
+        // candidate unreachable from this network; try next or stay on relay
+      }
+    }
+    node.p2pDirect = null;
+    if (node.kind === 'relay') node.transport = 'relay';
+  }
+
+  function syncRelayDaemons(daemons) {
+    const seenIds = new Set();
+    for (const d of daemons || []) {
+      const id = safeNodeId(d.id || d.name);
+      if (id === 'local') continue;
+      seenIds.add(id);
+      const prev = nodes.get(id);
+      const node = {
+        id,
+        name: d.name || id,
+        kind: 'relay',
+        transport: prev?.p2pDirect ? 'p2p-direct' : 'relay',
+        online: true,
+        telemetry: d.telemetry || prev?.telemetry || {},
+        directCandidates: d.directCandidates || [],
+        p2pDirect: prev?.p2pDirect || null,
+        observedIp: d.observedIp || null,
+        lastSeenAt: d.lastSeenAt || new Date().toISOString(),
+      };
+      nodes.set(id, node);
+      writeNodeCache(node);
+      if (node.directCandidates.length > 0 && !node.p2pDirect) {
+        void probeP2PDirect(node);
+      }
+    }
+
+    for (const [id, node] of nodes.entries()) {
+      if (node.kind === 'relay' && !seenIds.has(id)) {
+        node.online = false;
+        node.p2pDirect = null;
+        node.transport = 'relay';
+        writeNodeCache(node);
+      }
+    }
+    persistFleet();
+    broadcastFleet();
+  }
+
+  function disconnectRelay() {
+    if (relayState.reconnectTimer) {
+      clearTimeout(relayState.reconnectTimer);
+      relayState.reconnectTimer = null;
+    }
+    if (relayState.ws) {
+      try {
+        relayState.ws.close();
+      } catch {}
+      relayState.ws = null;
+    }
+    relayState.connected = false;
+    relayState.hubId = null;
+    for (const res of relayState.inflight.values()) {
+      try {
+        res.end();
+      } catch {}
+    }
+    relayState.inflight.clear();
+  }
+
+  function connectRelay() {
+    if (!relayCfg.url || relayState.stopped) return;
+    disconnectRelay();
+
+    let wsUrl;
+    try {
+      const parsed = new URL(relayCfg.url);
+      const wsProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:';
+      wsUrl =
+        `${wsProto}//${parsed.host}/ws/relay` +
+        `?role=hub&fleet=${encodeURIComponent(relayCfg.fleet || 'default')}` +
+        `&name=${encodeURIComponent(os.hostname())}` +
+        `&token=${encodeURIComponent(relayCfg.token || '')}`;
+    } catch {
+      return;
+    }
+
+    const ws = connectWebSocket(wsUrl);
+    relayState.ws = ws;
+
+    ws.on('open', () => {
+      relayState.connected = true;
+      broadcastFleet();
+      if (!opts.quiet) {
+        console.log(`  ✓ Connected to Central Relay "${relayCfg.url}" (fleet: ${relayCfg.fleet})`);
+      }
+    });
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'welcome') {
+        relayState.hubId = msg.hubId || null;
+        syncRelayDaemons(msg.daemons || []);
+        return;
+      }
+      if (msg.type === 'fleet_peers') {
+        syncRelayDaemons(msg.daemons || []);
+        return;
+      }
+
+      const targetRes = relayState.inflight.get(msg.reqId);
+      if (!targetRes) return;
+      if (msg.type === 'res_head') {
+        if (!targetRes.headersSent) {
+          targetRes.writeHead(msg.status || 200, msg.headers || {});
+        }
+      } else if (msg.type === 'res_chunk') {
+        targetRes.write(Buffer.from(msg.chunk, 'base64'));
+      } else if (msg.type === 'res_end') {
+        targetRes.end();
+        relayState.inflight.delete(msg.reqId);
+      } else if (msg.type === 'res_error') {
+        if (!targetRes.headersSent) {
+          targetRes.writeHead(502, { 'Content-Type': 'application/json' });
+          targetRes.end(JSON.stringify({ error: msg.error }));
+        } else {
+          targetRes.end();
+        }
+        relayState.inflight.delete(msg.reqId);
+      }
+    });
+
+    ws.on('close', () => {
+      if (relayState.ws !== ws) return;
+      relayState.connected = false;
+      relayState.hubId = null;
+      for (const res of relayState.inflight.values()) {
+        try {
+          res.end();
+        } catch {}
+      }
+      relayState.inflight.clear();
+      for (const node of nodes.values()) {
+        if (node.kind === 'relay') {
+          node.online = false;
+          node.p2pDirect = null;
+          node.transport = 'relay';
+        }
+      }
+      broadcastFleet();
+      if (!relayState.stopped && relayCfg.url) {
+        relayState.reconnectTimer = setTimeout(connectRelay, 3000);
+      }
+    });
+
+    ws.on('error', () => {
+      // handled by close reconnect
+    });
+  }
+
+  async function proxyHttpOverRelay(req, res, nodeId, strippedPath) {
+    if (!relayState.ws || relayState.ws.readyState !== 1) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: `Central Relay is offline; cannot reach "${nodeId}".` }));
+      return;
+    }
+
+    const chunks = [];
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      for await (const c of req) chunks.push(c);
+    }
+    const bodyBase64 = chunks.length ? Buffer.concat(chunks).toString('base64') : '';
+    const reqId = `rr_${crypto.randomBytes(6).toString('hex')}`;
+    relayState.inflight.set(reqId, res);
+
+    req.on('close', () => {
+      relayState.inflight.delete(reqId);
+    });
+
+    relayState.ws.send(
+      JSON.stringify({
+        type: 'relay_req',
+        targetNodeId: nodeId,
+        reqId,
+        method: req.method,
+        path: strippedPath,
+        headers: req.headers,
+        bodyBase64,
+      }),
+    );
+  }
 
   async function proxyHttpToUpstream(req, res, targetBase, extraHeaders, strippedPath) {
     const chunks = [];
@@ -284,6 +534,30 @@ export async function startMissionControlHub(opts = {}) {
       res.write(`event: fleet\ndata: ${JSON.stringify(getFleetSnapshot(actualPort))}\n\n`);
       sseClients.add(res);
       req.on('close', () => sseClients.delete(res));
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hub/relay') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      relayCfg = {
+        url: String(body.url || '').trim().replace(/\/$/, ''),
+        fleet: String(body.fleet || 'default').trim() || 'default',
+        token: String(body.token || '').trim(),
+      };
+      if (relayCfg.url) {
+        fs.writeFileSync(relayFile, JSON.stringify(relayCfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+        connectRelay();
+      } else {
+        disconnectRelay();
+        try {
+          fs.unlinkSync(relayFile);
+        } catch {}
+        broadcastFleet();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, relay: { url: relayCfg.url, fleet: relayCfg.fleet } }));
       return;
     }
 
@@ -414,6 +688,22 @@ export async function startMissionControlHub(opts = {}) {
 
       if (node.kind === 'tunnel') {
         await proxyHttpOverTunnel(req, res, nodeId, strippedPath);
+        return;
+      }
+
+      if (node.kind === 'relay') {
+        // Prefer direct P2P when probed reachable; otherwise seamlessly route via Central Relay WSS
+        if (node.p2pDirect?.url) {
+          await proxyHttpToUpstream(
+            req,
+            res,
+            node.p2pDirect.url,
+            node.p2pDirect.secret ? { 'x-agy-secret': node.p2pDirect.secret } : {},
+            strippedPath,
+          );
+          return;
+        }
+        await proxyHttpOverRelay(req, res, nodeId, strippedPath);
         return;
       }
     }
@@ -549,12 +839,19 @@ export async function startMissionControlHub(opts = {}) {
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const hubUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${actualPort}`;
 
+  if (relayCfg.url) {
+    connectRelay();
+  }
+
   if (!opts.quiet) {
     console.log('');
     console.log('  ✦ Antigravity Mission Control Hub (Multi-Machine Remote Control)');
     console.log(`  ➜ Mission Control: ${hubUrl}`);
     console.log(`  ➜ Local Engine:    ${localDsh.origin} (@deepseek-ai/dsh)`);
     console.log(`  ➜ Pairing Secret:  ${hubSecret}`);
+    if (relayCfg.url) {
+      console.log(`  ➜ Central Relay:   ${relayCfg.url} (fleet: ${relayCfg.fleet})`);
+    }
     console.log('');
     console.log('  Connect any remote machine (VPS / GPU server / Colab) with:');
     console.log(`    bun run daemon -- --name gpu-box --hub ${hubUrl} --secret ${hubSecret}`);
@@ -568,6 +865,8 @@ export async function startMissionControlHub(opts = {}) {
     localDsh,
     server,
     async stop() {
+      relayState.stopped = true;
+      disconnectRelay();
       clearInterval(healthTimer);
       for (const r of sseClients) {
         try {

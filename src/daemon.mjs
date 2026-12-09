@@ -5,11 +5,14 @@
  * Run this on any remote machine (VPS, GPU server, Colab, Mac mini, office PC) to expose
  * its real `@deepseek-ai/dsh` agent engine to your Antigravity Mission Control Hub:
  *
- *   Mode A — Outbound Reverse Tunnel (works behind NAT/firewalls/Colab with NO public IP!):
+ *   Mode A — Outbound Reverse Tunnel to Hub (single-NAT):
  *     antigravity daemon --name gpu-box --hub http://<your-hub>:3000 --secret <hub-secret>
  *
  *   Mode B — Direct Daemon Server (for Tailscale / LAN / VPN / SSH port-forward):
  *     antigravity daemon --name gpu-box --host 0.0.0.0 --port 4100 --secret <daemon-secret>
+ *
+ *   Mode C — Thin Central Relay Server (double-NAT / cross-internet + P2P candidate exchange):
+ *     antigravity daemon --name a17 --relay wss://<your-relay>:8787 --token <fleet-token>
  */
 
 import crypto from 'node:crypto';
@@ -17,11 +20,36 @@ import http from 'node:http';
 import os from 'node:os';
 import WebSocket from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
+import { connectWebSocket } from './ws-connect.mjs';
+
+function collectDirectCandidates(boundPort, secret) {
+  if (!boundPort) return [];
+  const candidates = [];
+  const ifaces = os.networkInterfaces();
+  for (const [iface, addrs] of Object.entries(ifaces)) {
+    for (const addr of addrs || []) {
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      // Skip common virtual/docker/bridge interfaces when possible unless it's Tailscale (100.64.0.0/10)
+      if (/^(docker|br-|veth|cvd-)/.test(iface)) continue;
+      const isTailscale = addr.address.startsWith('100.');
+      candidates.push({
+        url: `http://${addr.address}:${boundPort}`,
+        secret,
+        iface,
+        kind: isTailscale ? 'tailscale' : 'lan',
+      });
+    }
+  }
+  return candidates;
+}
 
 function parseFlags(argv) {
   const out = {
     name: os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 28) || 'remote',
     hub: process.env.AGY_HUB_URL || '',
+    relay: process.env.AGY_RELAY_URL || '',
+    fleet: process.env.AGY_FLEET || 'default',
+    token: process.env.AGY_RELAY_TOKEN || '',
     secret: process.env.AGY_SECRET || '',
     host: '127.0.0.1',
     port: 0,
@@ -31,6 +59,9 @@ function parseFlags(argv) {
     const a = argv[i];
     if (a === '--name' && argv[i + 1]) out.name = argv[++i];
     else if (a === '--hub' && argv[i + 1]) out.hub = argv[++i];
+    else if (a === '--relay' && argv[i + 1]) out.relay = argv[++i];
+    else if (a === '--fleet' && argv[i + 1]) out.fleet = argv[++i];
+    else if (a === '--token' && argv[i + 1]) out.token = argv[++i];
     else if (a === '--secret' && argv[i + 1]) out.secret = argv[++i];
     else if (a === '--host' && argv[i + 1]) out.host = argv[++i];
     else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
@@ -43,7 +74,8 @@ function parseFlags(argv) {
  * Proxies one HTTP/SSE request over the outbound WebSocket Reverse Tunnel to local DSH.
  */
 async function handleTunneledHttpRequest(ws, dsh, msg) {
-  const { reqId, method, path: reqPath, headers: inHeaders, bodyBase64 } = msg;
+  const { reqId, fromHubId, method, path: reqPath, headers: inHeaders, bodyBase64 } = msg;
+  const routeExtra = fromHubId ? { toHubId: fromHubId } : {};
   const targetUrl = `${dsh.origin}${reqPath}`;
   const reqHeaders = new Headers();
 
@@ -78,7 +110,7 @@ async function handleTunneledHttpRequest(ws, dsh, msg) {
     });
 
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'res_head', reqId, status: res.status, headers: resHeaders }));
+      ws.send(JSON.stringify({ type: 'res_head', reqId, ...routeExtra, status: res.status, headers: resHeaders }));
     }
 
     if (res.body) {
@@ -90,27 +122,38 @@ async function handleTunneledHttpRequest(ws, dsh, msg) {
           ac.abort();
           break;
         }
-        ws.send(JSON.stringify({ type: 'res_chunk', reqId, chunk: Buffer.from(value).toString('base64') }));
+        ws.send(
+          JSON.stringify({
+            type: 'res_chunk',
+            reqId,
+            ...routeExtra,
+            chunk: Buffer.from(value).toString('base64'),
+          }),
+        );
       }
     }
 
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'res_end', reqId }));
+      ws.send(JSON.stringify({ type: 'res_end', reqId, ...routeExtra }));
     }
   } catch (err) {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'res_error', reqId, error: String(err) }));
+      ws.send(JSON.stringify({ type: 'res_error', reqId, ...routeExtra, error: String(err) }));
     }
   }
 }
 
 export async function startRemoteDaemon(rawOpts = {}) {
+  const hasOutbound = Boolean(rawOpts.hub || rawOpts.relay);
   const opts = {
     name: rawOpts.name || os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 28) || 'remote',
     hub: rawOpts.hub || '',
+    relay: rawOpts.relay || '',
+    fleet: rawOpts.fleet || 'default',
+    token: rawOpts.token || rawOpts.secret || '',
     secret: rawOpts.secret || crypto.randomBytes(12).toString('hex'),
-    host: rawOpts.host || '127.0.0.1',
-    port: rawOpts.port ?? (rawOpts.hub ? 0 : 4100),
+    host: rawOpts.host || (hasOutbound ? '127.0.0.1' : '0.0.0.0'),
+    port: rawOpts.port ?? (hasOutbound ? 0 : 4100),
     workspace: rawOpts.workspace || process.cwd(),
     dshHome: rawOpts.dshHome,
   };
@@ -124,11 +167,13 @@ export async function startRemoteDaemon(rawOpts = {}) {
 
   let directServer = null;
   let tunnelWs = null;
+  let relayWs = null;
   let stopped = false;
   let reconnectTimer = null;
+  let relayReconnectTimer = null;
 
-  // Mode B: Direct authenticated HTTP+SSE proxy server (optional when running in tunnel-only mode unless port specified)
-  if (!opts.hub || opts.port > 0) {
+  // Mode B: Direct authenticated HTTP+SSE proxy server (also enables P2P direct upgrade when paired with --relay)
+  if (!hasOutbound || opts.port > 0) {
     directServer = http.createServer(async (req, res) => {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
 
@@ -203,6 +248,10 @@ export async function startRemoteDaemon(rawOpts = {}) {
     await new Promise((resolve) => directServer.listen(opts.port, opts.host, resolve));
   }
 
+  const boundAddr = directServer ? directServer.address() : null;
+  const boundPort = boundAddr && typeof boundAddr === 'object' ? boundAddr.port : null;
+  const directCandidates = boundPort ? collectDirectCandidates(boundPort, opts.secret) : [];
+
   // Mode A: Outbound Reverse Tunnel to Master Hub
   const connectTunnel = () => {
     if (!opts.hub || stopped) return;
@@ -210,7 +259,7 @@ export async function startRemoteDaemon(rawOpts = {}) {
     const wsProto = hubUrl.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${wsProto}//${hubUrl.host}/api/hub/tunnel?name=${encodeURIComponent(opts.name)}&secret=${encodeURIComponent(opts.secret)}`;
 
-    const ws = new WebSocket(wsUrl);
+    const ws = connectWebSocket(wsUrl);
     tunnelWs = ws;
 
     ws.on('open', () => {
@@ -219,6 +268,7 @@ export async function startRemoteDaemon(rawOpts = {}) {
           type: 'hello',
           name: opts.name,
           telemetry,
+          directCandidates,
         }),
       );
       if (!rawOpts.quiet) {
@@ -234,7 +284,7 @@ export async function startRemoteDaemon(rawOpts = {}) {
         return;
       }
       if (msg.type === 'ping') {
-        ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), telemetry }));
+        ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), telemetry, directCandidates }));
       } else if (msg.type === 'http_req') {
         void handleTunneledHttpRequest(ws, dsh, msg);
       }
@@ -250,10 +300,77 @@ export async function startRemoteDaemon(rawOpts = {}) {
     });
   };
 
-  if (opts.hub) connectTunnel();
+  // Mode C: Outbound WSS connection to Thin Central Control & Relay Server
+  const connectRelay = () => {
+    if (!opts.relay || stopped) return;
+    const relayParsed = new URL(opts.relay);
+    const wsProto =
+      relayParsed.protocol === 'https:' || relayParsed.protocol === 'wss:' ? 'wss:' : 'ws:';
+    const wsUrl =
+      `${wsProto}//${relayParsed.host}/ws/relay` +
+      `?role=daemon&fleet=${encodeURIComponent(opts.fleet)}` +
+      `&name=${encodeURIComponent(opts.name)}` +
+      `&token=${encodeURIComponent(opts.token)}`;
 
-  const boundAddr = directServer ? directServer.address() : null;
-  const directUrl = boundAddr && typeof boundAddr === 'object' ? `http://${opts.host === '0.0.0.0' ? '127.0.0.1' : opts.host}:${boundAddr.port}` : null;
+    const ws = connectWebSocket(wsUrl);
+    relayWs = ws;
+
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({
+          type: 'hello',
+          name: opts.name,
+          telemetry,
+          directCandidates,
+          capabilities: {
+            engine: '@deepseek-ai/dsh',
+            p2pDirectProbe: directCandidates.length > 0,
+            relayHttpStream: true,
+          },
+        }),
+      );
+      if (!rawOpts.quiet) {
+        console.log(`  ✓ Connected to relay "${opts.relay}" (fleet: ${opts.fleet}, node: ${opts.name})`);
+      }
+    });
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (msg.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), telemetry, directCandidates }));
+      } else if (msg.type === 'relay_req') {
+        void handleTunneledHttpRequest(ws, dsh, msg);
+      } else if (msg.type === 'p2p_signal' && msg.fromHubId) {
+        // Respond with latest direct candidates for P2P upgrade probing
+        ws.send(
+          JSON.stringify({
+            type: 'p2p_signal',
+            toHubId: msg.fromHubId,
+            signal: { type: 'candidates', directCandidates },
+          }),
+        );
+      }
+    });
+
+    ws.on('close', () => {
+      if (!stopped) {
+        relayReconnectTimer = setTimeout(connectRelay, 3000);
+      }
+    });
+    ws.on('error', () => {
+      // handled by close reconnect
+    });
+  };
+
+  if (opts.hub) connectTunnel();
+  if (opts.relay) connectRelay();
+
+  const directUrl = boundPort ? `http://${opts.host === '0.0.0.0' ? '127.0.0.1' : opts.host}:${boundPort}` : null;
 
   if (!rawOpts.quiet) {
     console.log('');
@@ -261,6 +378,7 @@ export async function startRemoteDaemon(rawOpts = {}) {
     console.log(`  ➜ Host:      ${telemetry.hostname} (${telemetry.platform}/${telemetry.arch}, ${telemetry.cpus} vCPU, ${telemetry.totalMemGB}GB)`);
     console.log(`  ➜ Workspace: ${telemetry.workspace}`);
     console.log(`  ➜ Engine:    ${dsh.origin} (@deepseek-ai/dsh)`);
+    if (opts.relay) console.log(`  ➜ Relay:     ${opts.relay} (fleet: ${opts.fleet}, outbound WSS)`);
     if (opts.hub) console.log(`  ➜ Tunnel:    ${opts.hub} (outbound reverse tunnel)`);
     if (directUrl) console.log(`  ➜ Direct:    ${directUrl}  (secret: ${opts.secret})`);
     console.log('');
@@ -270,13 +388,18 @@ export async function startRemoteDaemon(rawOpts = {}) {
     name: opts.name,
     secret: opts.secret,
     directUrl,
-    port: boundAddr && typeof boundAddr === 'object' ? boundAddr.port : null,
+    directCandidates,
+    port: boundPort,
     dsh,
     async stop() {
       stopped = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (relayReconnectTimer) clearTimeout(relayReconnectTimer);
       try {
         tunnelWs?.close();
+      } catch {}
+      try {
+        relayWs?.close();
       } catch {}
       if (directServer) {
         await new Promise((r) => directServer.close(r));

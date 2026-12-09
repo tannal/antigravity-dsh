@@ -16,6 +16,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startRemoteDaemon } from '../src/daemon.mjs';
 import { startMissionControlHub } from '../src/hub.mjs';
+import { startRelayServer } from '../src/relay.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -99,6 +100,75 @@ test('Master Hub + Remote Control Daemon over WebSocket Reverse Tunnel works end
   } finally {
     if (daemon) await daemon.stop();
     await hub.stop();
+    fs.rmSync(tmpHubHome, { recursive: true, force: true });
+    fs.rmSync(tmpRemoteHome, { recursive: true, force: true });
+  }
+});
+
+test('Thin Central Relay Server bridges Hub and Daemon (both outbound WSS) end-to-end', async () => {
+  const tmpHubHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-relay-hub-'));
+  const tmpRemoteHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-relay-daemon-'));
+
+  const relay = await startRelayServer({
+    host: '127.0.0.1',
+    port: 0,
+    token: 'relay-secret-token',
+    quiet: true,
+  });
+
+  let hub = null;
+  let daemon = null;
+  try {
+    hub = await startMissionControlHub({
+      port: 0,
+      agyHome: tmpHubHome,
+      relay: relay.wsUrl,
+      fleet: 'team-alpha',
+      relayToken: relay.token,
+      quiet: true,
+    });
+
+    daemon = await startRemoteDaemon({
+      name: 'a17-relay',
+      relay: relay.wsUrl,
+      fleet: 'team-alpha',
+      token: relay.token,
+      port: 0, // pure relay mode (no direct port exposed)
+      dshHome: tmpRemoteHome,
+      quiet: true,
+    });
+
+    // Wait for Relay -> Hub peer discovery
+    let fleet = null;
+    for (let i = 0; i < 25; i++) {
+      fleet = await (await fetch(`${hub.url}/api/hub/fleet`)).json();
+      if (fleet.relay?.connected && fleet.nodes.some((n) => n.id === 'a17-relay' && n.online)) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    assert.equal(fleet.relay.connected, true);
+    const relayedNode = fleet.nodes.find((n) => n.id === 'a17-relay');
+    assert.ok(relayedNode, 'Expected a17-relay to be discovered via Central Relay');
+    assert.equal(relayedNode.kind, 'relay');
+    assert.equal(relayedNode.transport, 'relay');
+    assert.equal(relayedNode.online, true);
+
+    // Relay health endpoint reports 1 fleet, 1 daemon, 1 hub
+    const health = await (await fetch(`${relay.url}/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.fleets, 1);
+    assert.equal(health.daemons, 1);
+    assert.equal(health.hubs, 1);
+
+    // Proxy live HTTP request through Hub -> Central Relay WSS -> Remote Daemon DSH
+    const res = await fetch(`${hub.url}/nodes/a17-relay/`);
+    assert.equal(res.status, 200, `Expected relayed /nodes/a17-relay/ HTTP 200, got ${res.status}`);
+    const html = await res.text();
+    assert.match(html, /@antigravity-oss\/ui-brand-antigravity/);
+  } finally {
+    if (daemon) await daemon.stop();
+    if (hub) await hub.stop();
+    await relay.stop();
     fs.rmSync(tmpHubHome, { recursive: true, force: true });
     fs.rmSync(tmpRemoteHome, { recursive: true, force: true });
   }

@@ -264,6 +264,7 @@
         <span class="pill" id="activeMeta">connecting...</span>
       </div>
       <div class="bar-group">
+        <span class="pill" id="relayBadge" style="display:none;">relay</span>
         <span class="pill" id="fleetCount">1 machine</span>
         <button class="btn" onclick="reloadActiveFrame()">↻ Reload</button>
         <button class="btn primary" onclick="openPairModal()">+ Remote Machine</button>
@@ -292,6 +293,19 @@
         <span>🌐 Remote Control — Connect Other Machines</span>
         <button class="btn" onclick="closePairModal()">✕</button>
       </h2>
+
+      <div class="card">
+        <strong>Option 0 · Thin Central Relay Server (Double-NAT / Cross-Internet · Tailscale/RustDesk Style)</strong>
+        <div style="color:var(--muted);margin-top:4px;">Both your laptop and remote servers dial outbound WSS to a lightweight relay (auto-upgrades to P2P direct when reachable):</div>
+        <input class="input" id="relayUrl" placeholder="Relay URL (e.g. wss://relay.example.com:8787)" />
+        <input class="input" id="relayFleet" placeholder="Fleet namespace (default)" />
+        <input class="input" id="relayToken" placeholder="Fleet token" />
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <button class="btn primary" onclick="saveRelayConfig()">Connect Relay</button>
+          <button class="btn" onclick="clearRelayConfig()">Disconnect</button>
+        </div>
+        <pre class="cmd" id="relayDaemonCmd" style="display:none;margin-top:8px;"></pre>
+      </div>
 
       <div class="card">
         <strong>Option 1 · Outbound Reverse Tunnel (Works behind NAT / Firewalls / Colab)</strong>
@@ -330,6 +344,7 @@
 
   function nodeIcon(node) {
     if (node.kind === 'local') return '💻';
+    if (node.kind === 'relay') return node.transport === 'p2p-direct' ? '⚡' : '🛰';
     if (node.kind === 'tunnel') return '☁';
     return '🖥';
   }
@@ -383,6 +398,25 @@
     try { await navigator.clipboard.writeText(t); } catch {}
   }
 
+  async function saveRelayConfig() {
+    const url = document.getElementById('relayUrl').value.trim();
+    const fleetName = document.getElementById('relayFleet').value.trim() || 'default';
+    const token = document.getElementById('relayToken').value.trim();
+    await fetch('/api/hub/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, fleet: fleetName, token }),
+    });
+  }
+
+  async function clearRelayConfig() {
+    await fetch('/api/hub/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: '', fleet: 'default', token: '' }),
+    });
+  }
+
   async function addDirectNode() {
     const name = document.getElementById('directName').value.trim();
     const url = document.getElementById('directUrl').value.trim();
@@ -410,6 +444,17 @@
 
   function renderModal() {
     if (!fleet) return;
+    const relayUrlInput = document.getElementById('relayUrl');
+    const relayFleetInput = document.getElementById('relayFleet');
+    if (fleet.relay?.url && !relayUrlInput.value) relayUrlInput.value = fleet.relay.url;
+    if (fleet.relay?.fleet && !relayFleetInput.value) relayFleetInput.value = fleet.relay.fleet;
+    const relayCmdEl = document.getElementById('relayDaemonCmd');
+    if (fleet.relay?.url) {
+      relayCmdEl.style.display = 'block';
+      relayCmdEl.textContent = `bun run daemon -- --name a17 --relay ${fleet.relay.url} --fleet ${fleet.relay.fleet || 'default'} --token <your-token>`;
+    } else {
+      relayCmdEl.style.display = 'none';
+    }
     const cmd = `git clone https://github.com/tannal/antigravity-dsh.git && cd antigravity-dsh && bun install && DEEPSEEK_API_KEY=sk-... bun run daemon -- --name remote-1 --hub ${fleet.hub.url} --secret ${fleet.hub.secret}`;
     document.getElementById('tunnelCmd').textContent = cmd;
     document.getElementById('fleetInventory').innerHTML = fleet.nodes.map(n => `
@@ -417,7 +462,7 @@
         <div>
           <strong>${nodeIcon(n)} ${esc(n.name)}</strong>
           <span class="pill ${n.online ? 'green' : 'red'}" style="margin-left:6px;">${n.online ? 'online' : 'offline (cached)'}</span>
-          <span class="pill" style="margin-left:4px;">${esc(n.kind)}</span>
+          <span class="pill" style="margin-left:4px;">${esc(n.transport || n.kind)}</span>
           <div style="color:var(--muted);font-size:11px;margin-top:3px;font-family:var(--mono);">${esc(n.telemetry?.hostname || '')} · ${esc(n.telemetry?.platform || '')}/${esc(n.telemetry?.arch || '')} · ${esc(n.telemetry?.workspace || '')}</div>
         </div>
         ${n.id !== 'local' ? `<button class="btn" onclick="removeNode('${esc(n.id)}')">Remove</button>` : ''}
@@ -438,12 +483,21 @@
 
     const active = nodes.find(n => n.id === activeNodeId) || nodes[0];
     if (active) {
-      document.getElementById('activeNodeBadge').textContent = `${nodeIcon(active)} ${active.name} (${active.kind})`;
+      document.getElementById('activeNodeBadge').textContent = `${nodeIcon(active)} ${active.name} (${active.transport || active.kind})`;
       document.getElementById('panePrimaryLabel').textContent = `${nodeIcon(active)} ${active.name}`;
       const t = active.telemetry || {};
       document.getElementById('activeMeta').textContent = t.hostname
         ? `${t.hostname} · ${t.platform}/${t.arch} · ${t.cpus || '?'} vCPU · ${t.workspace || ''}`
         : (active.online ? 'online' : 'offline');
+    }
+
+    const relayBadge = document.getElementById('relayBadge');
+    if (fleet.relay?.url) {
+      relayBadge.style.display = 'inline-flex';
+      relayBadge.className = `pill ${fleet.relay.connected ? 'green' : 'red'}`;
+      relayBadge.textContent = fleet.relay.connected ? `Relay · ${fleet.relay.fleet}` : 'Relay · reconnecting';
+    } else {
+      relayBadge.style.display = 'none';
     }
 
     const onlineCnt = nodes.filter(n => n.online).length;
