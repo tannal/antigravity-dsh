@@ -18,7 +18,21 @@
       for complex multi-step work, leverage parallel subagents/teams when work splits cleanly,
       and strictly respect workspace permission & sandbox boundaries.
 
-# 2. Disable the official DeepSeek whale brand so `@antigravity-oss/ui-brand-antigravity`
+# 2. Pure API-key mode: disable DeepSeek account login UI & account OAuth route.
+#    Just set DEEPSEEK_API_KEY=sk-... (or paste it in Settings -> Models) — no sign-in needed!
+- id: deepseek-account
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: ui-settings-account
+  disabled: true
+
+- id: ui-account-notifications
+  disabled: true
+
+# 3. Disable the official DeepSeek whale brand so `@antigravity-oss/ui-brand-antigravity`
 #    (mounted by bin/antigravity.mjs with its resolved absolute path) owns all brand slots.
 - id: ui-brand-official
   disabled: true

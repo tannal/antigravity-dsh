@@ -72,7 +72,8 @@ test('boots real @deepseek-ai/dsh web server and serves Antigravity brand client
     assert.equal(homeRes.status, 200, `Home page ${fullUrl} returned ${homeRes.status} (authRes=${authRes.status})`);
     const html = await homeRes.text();
     assert.match(html, /@antigravity-oss\/ui-brand-antigravity/, 'Expected Antigravity plugin in live __DSH_BOOT__ HTML');
-    assert.doesNotMatch(html, /"id":"ui-brand-official","name":"@deepseek-ai\/dsh-client-ui-brand-official"/);
+    assert.doesNotMatch(html, /"id":"@deepseek-ai\/dsh-client-ui-brand-official"/);
+    assert.doesNotMatch(html, /"id":"@deepseek-ai\/dsh-client-ui-settings-account"/);
 
     // 2. Fetch the exact combo/entry plugin URL from __DSH_BOOT__ and verify AntigravityOrbSvg is served
     const bootMatch = html.match(/globalThis\["__DSH_BOOT__"\]\s*=\s*(\{[\s\S]*?\});?<\/script>/);

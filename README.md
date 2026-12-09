@@ -35,10 +35,10 @@ flowchart TB
 git clone https://github.com/tannal/antigravity-dsh.git
 cd antigravity-dsh
 bun install   # or: npm install
-bun start     # or: npm start
+DEEPSEEK_API_KEY=sk-your-key bun start   # no DeepSeek account login required!
 ```
 
-Open **`http://127.0.0.1:3000`** in your browser!
+Open **`http://127.0.0.1:3000`** in your browser! (Or start without env vars and paste your DeepSeek / Gemini / OpenAI / Anthropic API key in **Settings → Models**.)
 
 ### Other Surfaces (Same Overlay)
 
