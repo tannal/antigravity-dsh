@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity — Mission Control</title>
+  <style>
+    :root {
+      --rail-bg: #0c101b;
+      --bar-bg: #111625;
+      --card-bg: #161d30;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #4f8cff;
+      --purple: #8b5cf6;
+      --cyan: #22d3ee;
+      --green: #34d399;
+      --red: #f87171;
+      --grad: linear-gradient(135deg, #4285f4 0%, #8b5cf6 52%, #22d3ee 100%);
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      height: 100vh;
+      overflow: hidden;
+      background: var(--rail-bg);
+      color: var(--text);
+      font-family: var(--sans);
+      display: grid;
+      grid-template-columns: 64px 1fr;
+    }
+
+    /* Far-left Machine Fleet Rail */
+    nav.fleet-rail {
+      background: var(--rail-bg);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 12px 0;
+      gap: 10px;
+      z-index: 20;
+    }
+    .orb-logo {
+      width: 36px; height: 36px; border-radius: 11px;
+      background: var(--grad);
+      display: grid; place-items: center;
+      font-size: 17px; color: #fff;
+      box-shadow: 0 0 20px rgba(79, 140, 255, 0.45);
+      margin-bottom: 4px;
+      cursor: pointer;
+    }
+    .rail-divider { width: 28px; height: 1px; background: var(--border); margin: 2px 0; }
+    .node-list {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 9px;
+      overflow-y: auto;
+      width: 100%;
+      padding: 2px 0;
+    }
+    .node-btn {
+      position: relative;
+      width: 44px; height: 44px;
+      border-radius: 12px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      transition: all 0.15s ease;
+    }
+    .node-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .node-btn.active {
+      border-color: var(--accent);
+      background: rgba(79, 140, 255, 0.18);
+      box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.25);
+    }
+    .node-btn .mini-label {
+      font-size: 8.5px;
+      font-family: var(--mono);
+      color: var(--muted);
+      max-width: 38px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-top: 1px;
+    }
+    .node-btn.active .mini-label { color: #fff; }
+    .status-dot {
+      position: absolute;
+      top: 4px; right: 4px;
+      width: 8px; height: 8px;
+      border-radius: 99px;
+      border: 1.5px solid var(--rail-bg);
+    }
+    .status-dot.online { background: var(--green); box-shadow: 0 0 6px var(--green); }
+    .status-dot.offline { background: var(--red); }
+
+    .rail-action {
+      width: 40px; height: 40px;
+      border-radius: 11px;
+      background: transparent;
+      border: 1px dashed var(--border);
+      color: var(--muted);
+      font-size: 18px;
+      cursor: pointer;
+      display: grid; place-items: center;
+      transition: all 0.15s;
+    }
+    .rail-action:hover, .rail-action.active {
+      border-style: solid;
+      border-color: var(--accent);
+      color: var(--text);
+      background: rgba(79, 140, 255, 0.14);
+    }
+
+    /* Main Right Area */
+    section.stage {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+    header.fleet-bar {
+      height: 36px;
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--border);
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .bar-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 99px;
+      font-size: 11px; font-family: var(--mono);
+      background: var(--card-bg); border: 1px solid var(--border);
+      color: var(--text); white-space: nowrap;
+    }
+    .pill.green { color: var(--green); border-color: rgba(52,211,153,0.35); }
+    .pill.red { color: var(--red); border-color: rgba(248,113,113,0.35); }
+    .pill.accent { color: var(--accent); border-color: rgba(79,140,255,0.35); }
+    .btn {
+      background: var(--card-bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 4px 10px; font-size: 11.5px; cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--grad); border: none; color: #fff; font-weight: 600; }
+
+    /* Viewport (Single or Split View) */
+    .viewport {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr;
+      background: #fff;
+      overflow: hidden;
+    }
+    .viewport.split { grid-template-columns: 1fr 1fr; gap: 2px; background: var(--rail-bg); }
+    .pane {
+      position: relative;
+      width: 100%; height: 100%;
+      display: flex; flex-direction: column;
+      background: var(--rail-bg);
+    }
+    .pane-header {
+      display: none;
+      height: 28px;
+      padding: 0 10px;
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .viewport.split .pane-header { display: flex; }
+    iframe.node-frame {
+      flex: 1;
+      width: 100%; height: 100%;
+      border: none;
+      background: #151517;
+    }
+
+    /* Remote Pairing Modal */
+    .modal-bg {
+      position: fixed; inset: 0;
+      background: rgba(0,0,0,0.65);
+      backdrop-filter: blur(4px);
+      display: none; place-items: center;
+      z-index: 100;
+    }
+    .modal-bg.open { display: grid; }
+    .modal {
+      width: min(640px, 92vw);
+      max-height: 86vh;
+      overflow-y: auto;
+      background: var(--bar-bg);
+      border: 1px solid rgba(148,163,184,0.28);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+    }
+    .modal h2 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 12px;
+      font-size: 12.5px;
+    }
+    pre.cmd {
+      background: #080b12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 8px 0;
+    }
+    .input {
+      width: 100%;
+      background: #080b12;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 12px;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <nav class="fleet-rail">
+    <div class="orb-logo" title="Antigravity Mission Control" onclick="openPairModal()">✦</div>
+    <div class="rail-divider"></div>
+    <div class="node-list" id="nodeList"></div>
+    <div class="rail-divider"></div>
+    <button class="rail-action" id="splitBtn" title="Split View (Watch 2 machines side-by-side)" onclick="toggleSplit()">⊞</button>
+    <button class="rail-action" title="Add / Pair Remote Machine Daemon" onclick="openPairModal()">+</button>
+  </nav>
+
+  <section class="stage">
+    <header class="fleet-bar">
+      <div class="bar-group">
+        <strong style="letter-spacing:-0.01em;">Antigravity Mission Control</strong>
+        <span class="pill accent" id="activeNodeBadge">local</span>
+        <span class="pill" id="activeMeta">connecting...</span>
+      </div>
+      <div class="bar-group">
+        <span class="pill" id="fleetCount">1 machine</span>
+        <button class="btn" onclick="reloadActiveFrame()">↻ Reload</button>
+        <button class="btn primary" onclick="openPairModal()">+ Remote Machine</button>
+      </div>
+    </header>
+
+    <div class="viewport" id="viewport">
+      <div class="pane" id="panePrimary">
+        <div class="pane-header"><span id="panePrimaryLabel">local</span></div>
+        <iframe class="node-frame" id="framePrimary" src="/nodes/local/"></iframe>
+      </div>
+      <div class="pane" id="paneSecondary" style="display:none;">
+        <div class="pane-header">
+          <span id="paneSecondaryLabel">Select 2nd machine</span>
+          <select id="secondarySelect" class="btn" onchange="setSecondaryNode(this.value)"></select>
+        </div>
+        <iframe class="node-frame" id="frameSecondary"></iframe>
+      </div>
+    </div>
+  </section>
+
+  <!-- Remote Control Pairing Modal -->
+  <div class="modal-bg" id="pairModal">
+    <div class="modal">
+      <h2>
+        <span>🌐 Remote Control — Connect Other Machines</span>
+        <button class="btn" onclick="closePairModal()">✕</button>
+      </h2>
+
+      <div class="card">
+        <strong>Option 1 · Outbound Reverse Tunnel (Works behind NAT / Firewalls / Colab)</strong>
+        <div style="color:var(--muted);margin-top:4px;">Run this on any remote Linux/macOS server or Colab VM — it boots the remote Antigravity daemon and auto-appears in your left Fleet Rail:</div>
+        <pre class="cmd" id="tunnelCmd">Loading...</pre>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn primary" onclick="copyText(document.getElementById('tunnelCmd').textContent)">Copy Command</button>
+          <span style="color:var(--muted);font-size:11px;">Replace <code>127.0.0.1</code> with your Hub's LAN / Tailscale / public IP when connecting from another machine.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <strong>Option 2 · Connect Direct Daemon (Tailscale / LAN / SSH Tunnel)</strong>
+        <div style="color:var(--muted);margin-top:4px;">On remote machine: <code>DEEPSEEK_API_KEY=sk-... bun run daemon -- --name gpu-box --host 0.0.0.0 --port 4100 --secret mysecret</code></div>
+        <input class="input" id="directName" placeholder="Machine name (e.g. gpu-box)" />
+        <input class="input" id="directUrl" placeholder="Daemon URL (e.g. http://100.64.0.12:4100)" />
+        <input class="input" id="directSecret" placeholder="Daemon secret" />
+        <button class="btn primary" style="margin-top:8px;" onclick="addDirectNode()">Connect Machine</button>
+      </div>
+
+      <div class="card">
+        <strong>Fleet Inventory &amp; Local Cache</strong>
+        <div id="fleetInventory" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  let fleet = null;
+  let activeNodeId = 'local';
+  let secondaryNodeId = null;
+  let splitMode = false;
+  const loadedSrc = { primary: '/nodes/local/', secondary: '' };
+
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+
+  function nodeIcon(node) {
+    if (node.kind === 'local') return '💻';
+    if (node.kind === 'tunnel') return '☁';
+    return '🖥';
+  }
+
+  function selectNode(id) {
+    activeNodeId = id;
+    const targetSrc = `/nodes/${encodeURIComponent(id)}/`;
+    if (loadedSrc.primary !== targetSrc) {
+      loadedSrc.primary = targetSrc;
+      document.getElementById('framePrimary').src = targetSrc;
+    }
+    render();
+  }
+
+  function setSecondaryNode(id) {
+    secondaryNodeId = id;
+    const targetSrc = `/nodes/${encodeURIComponent(id)}/`;
+    if (loadedSrc.secondary !== targetSrc) {
+      loadedSrc.secondary = targetSrc;
+      document.getElementById('frameSecondary').src = targetSrc;
+    }
+    render();
+  }
+
+  function toggleSplit() {
+    splitMode = !splitMode;
+    document.getElementById('viewport').classList.toggle('split', splitMode);
+    document.getElementById('splitBtn').classList.toggle('active', splitMode);
+    document.getElementById('paneSecondary').style.display = splitMode ? 'flex' : 'none';
+    if (splitMode && !secondaryNodeId && fleet?.nodes?.length) {
+      const other = fleet.nodes.find(n => n.id !== activeNodeId) || fleet.nodes[0];
+      setSecondaryNode(other.id);
+    }
+    render();
+  }
+
+  function reloadActiveFrame() {
+    const f = document.getElementById('framePrimary');
+    f.src = f.src;
+  }
+
+  function openPairModal() {
+    document.getElementById('pairModal').classList.add('open');
+    renderModal();
+  }
+  function closePairModal() {
+    document.getElementById('pairModal').classList.remove('open');
+  }
+
+  async function copyText(t) {
+    try { await navigator.clipboard.writeText(t); } catch {}
+  }
+
+  async function addDirectNode() {
+    const name = document.getElementById('directName').value.trim();
+    const url = document.getElementById('directUrl').value.trim();
+    const secret = document.getElementById('directSecret').value.trim();
+    if (!url) return;
+    const r = await fetch('/api/hub/nodes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, url, secret }),
+    });
+    const data = await r.json();
+    if (data.ok && data.node) {
+      document.getElementById('directName').value = '';
+      document.getElementById('directUrl').value = '';
+      document.getElementById('directSecret').value = '';
+      selectNode(data.node.id);
+      closePairModal();
+    }
+  }
+
+  async function removeNode(id) {
+    await fetch(`/api/hub/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (activeNodeId === id) selectNode('local');
+  }
+
+  function renderModal() {
+    if (!fleet) return;
+    const cmd = `git clone https://github.com/tannal/antigravity-dsh.git && cd antigravity-dsh && bun install && DEEPSEEK_API_KEY=sk-... bun run daemon -- --name remote-1 --hub ${fleet.hub.url} --secret ${fleet.hub.secret}`;
+    document.getElementById('tunnelCmd').textContent = cmd;
+    document.getElementById('fleetInventory').innerHTML = fleet.nodes.map(n => `
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;background:#0c101b;border-radius:8px;border:1px solid var(--border);">
+        <div>
+          <strong>${nodeIcon(n)} ${esc(n.name)}</strong>
+          <span class="pill ${n.online ? 'green' : 'red'}" style="margin-left:6px;">${n.online ? 'online' : 'offline (cached)'}</span>
+          <span class="pill" style="margin-left:4px;">${esc(n.kind)}</span>
+          <div style="color:var(--muted);font-size:11px;margin-top:3px;font-family:var(--mono);">${esc(n.telemetry?.hostname || '')} · ${esc(n.telemetry?.platform || '')}/${esc(n.telemetry?.arch || '')} · ${esc(n.telemetry?.workspace || '')}</div>
+        </div>
+        ${n.id !== 'local' ? `<button class="btn" onclick="removeNode('${esc(n.id)}')">Remove</button>` : ''}
+      </div>`).join('');
+  }
+
+  function render() {
+    if (!fleet) return;
+    const nodes = fleet.nodes || [];
+    document.getElementById('nodeList').innerHTML = nodes.map(n => `
+      <button class="node-btn ${n.id === activeNodeId ? 'active' : ''}"
+        title="${esc(n.name)} (${n.online ? 'online' : 'offline'}) · ${esc(n.telemetry?.hostname || '')}"
+        onclick="selectNode('${esc(n.id)}')">
+        <span class="status-dot ${n.online ? 'online' : 'offline'}"></span>
+        <span>${nodeIcon(n)}</span>
+        <span class="mini-label">${esc(n.name)}</span>
+      </button>`).join('');
+
+    const active = nodes.find(n => n.id === activeNodeId) || nodes[0];
+    if (active) {
+      document.getElementById('activeNodeBadge').textContent = `${nodeIcon(active)} ${active.name} (${active.kind})`;
+      document.getElementById('panePrimaryLabel').textContent = `${nodeIcon(active)} ${active.name}`;
+      const t = active.telemetry || {};
+      document.getElementById('activeMeta').textContent = t.hostname
+        ? `${t.hostname} · ${t.platform}/${t.arch} · ${t.cpus || '?'} vCPU · ${t.workspace || ''}`
+        : (active.online ? 'online' : 'offline');
+    }
+
+    const onlineCnt = nodes.filter(n => n.online).length;
+    document.getElementById('fleetCount').textContent = `${onlineCnt}/${nodes.length} online`;
+
+    const sel = document.getElementById('secondarySelect');
+    sel.innerHTML = nodes.map(n => `<option value="${esc(n.id)}" ${n.id === secondaryNodeId ? 'selected' : ''}>${esc(n.name)} (${n.online ? 'online' : 'offline'})</option>`).join('');
+    const sec = nodes.find(n => n.id === secondaryNodeId);
+    if (sec) document.getElementById('paneSecondaryLabel').textContent = `${nodeIcon(sec)} ${sec.name}`;
+
+    if (document.getElementById('pairModal').classList.contains('open')) renderModal();
+  }
+
+  document.getElementById('pairModal').addEventListener('click', (e) => {
+    if (e.target.id === 'pairModal') closePairModal();
+  });
+
+  const es = new EventSource('/api/hub/events');
+  es.addEventListener('fleet', (e) => {
+    fleet = JSON.parse(e.data);
+    render();
+  });
+</script>
+</body>
+</html>

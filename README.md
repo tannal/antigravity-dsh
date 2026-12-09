@@ -1,78 +1,89 @@
 # Antigravity DSH (`antigravity-dsh`)
 
-An open-source **`antigravity.google.com`** distribution built **directly on top of [`@deepseek-ai/dsh`](https://github.com/deepseek-ai/deepseek-harness)** as a real npm dependency + Cordis patch overlay — no fork bloat, full upstream compatibility, and one-command launch (`bun start` or `npm start`).
+An open-source **Multi-Machine Antigravity Mission Control** built on top of [`@deepseek-ai/dsh`](https://github.com/deepseek-ai/deepseek-harness) — control your **local laptop** and **all your remote servers / GPU boxes / Colab VMs** from one unified `localhost:3000` Mission Control UI, with **pure `DEEPSEEK_API_KEY` mode (zero account login)** and **split-screen multi-machine view**.
 
 ---
 
-## Architecture: Standing on DeepSeek Harness's Shoulders
-
-Instead of maintaining a hard fork of 60+ packages, `antigravity-dsh` pins `@deepseek-ai/dsh` as a normal npm dependency and layers Antigravity's identity, persona, and configuration through DeepSeek Harness's native **Cordis `--patch` overlay** (`antigravity.patch.yml`) + a dual-face browser plugin (`@antigravity-oss/ui-brand-antigravity`):
+## Architecture: Mission Control Hub + Remote Daemons
 
 ```mermaid
-flowchart TB
-    Launch["bun start / npm start<br/>bin/antigravity.mjs"] --> DSH["@deepseek-ai/dsh (npm dependency)<br/>web / tui / headless / sdk / acp"]
-    Patch["antigravity.patch.yml<br/>Cordis --patch Overlay"] --> DSH
-    Brand["@antigravity-oss/ui-brand-antigravity<br/>Orbital Logo · Wordmark · Hero Constellation Canvas"] --> DSH
-
-    subgraph Upstream["Included Automatically from @deepseek-ai/dsh"]
-        U1["Plan Mode (/plan) + Goal Mode (/goal) + /compact"]
-        U2["Subagents + Fork + Agent Team (Multi-Agent)"]
-        U3["Right Auxiliary Dock: Files · Document Preview · Terminal · Browser"]
-        U4["Deliverables & Git Workspace Changes (Diffs)"]
-        U5["Skills · AGENTS.md · MCP Manager · Schedules/Cron"]
-        U6["Multi-Provider Models (DeepSeek + OpenAI/Gemini/Anthropic via pi-ai)"]
-        U7["Permission Presets & Bash Sandbox"]
+flowchart LR
+    subgraph Laptop["Your Laptop (Master Mission Control — bun start)"]
+        UI["Antigravity Mission Control UI (http://127.0.0.1:3000)<br/>Fleet Rail · Split View · Pairing Modal"]
+        HUB["Hub Reverse Proxy & Tunnel Server<br/>/nodes/local/ · /nodes/gpu-box/ · /api/hub/tunnel"]
+        LOCAL["Local @deepseek-ai/dsh Engine"]
+        CACHE["Local Standby Cache<br/>~/.antigravity-dsh/cache/nodes/"]
     end
 
-    DSH --- Upstream
+    subgraph Remote1["Remote Machine A (GPU Server / Colab — behind NAT)"]
+        D1["antigravity daemon --hub ... --secret ...<br/>Outbound WebSocket Reverse Tunnel"]
+        E1["Remote @deepseek-ai/dsh Engine"]
+    end
+
+    subgraph Remote2["Remote Machine B (VPS / Tailscale / LAN)"]
+        D2["antigravity daemon --host 0.0.0.0 --port 4100"]
+        E2["Remote @deepseek-ai/dsh Engine"]
+    end
+
+    UI <--> HUB
+    HUB <--> LOCAL
+    HUB --> CACHE
+    D1 <==>|"Outbound WS Reverse Tunnel"| HUB
+    D1 --- E1
+    HUB <-->|"Direct HTTP+SSE (x-agy-secret)"| D2
+    D2 --- E2
 ```
 
 ---
 
 ## Quick Start
 
+### 1. On Your Own Computer (Master Mission Control Hub)
+
 ```bash
 git clone https://github.com/tannal/antigravity-dsh.git
 cd antigravity-dsh
 bun install   # or: npm install
-DEEPSEEK_API_KEY=sk-your-key bun start   # no DeepSeek account login required!
+DEEPSEEK_API_KEY=sk-your-key bun start
 ```
 
-Open **`http://127.0.0.1:3000`** in your browser! (Or start without env vars and paste your DeepSeek / Gemini / OpenAI / Anthropic API key in **Settings → Models**.)
+Open **`http://127.0.0.1:3000`** — you immediately get:
+- Far-left **Machine Fleet Rail** (`💻 Local` + remote machines + `⊞ Split View` + `+ Remote Machine`)
+- Full Antigravity-branded DeepSeek Harness workspace (Plan Mode, Goal Mode, Subagents + Fork, Agent Team, Skills, MCP, Browser/Terminal/Files dock, pure API-key mode with zero DeepSeek account sign-in!)
 
-### Other Surfaces (Same Overlay)
+### 2. On Any Other Machine (Remote Control Daemon)
+
+Install `antigravity-dsh` on your VPS, GPU box, Mac mini, or Google Colab VM, then start the daemon:
+
+#### Mode A: Outbound Reverse Tunnel (Works behind NAT / Firewalls / Colab — No Public IP Needed!)
+
+Click **`+ Remote Machine`** in your Mission Control UI to copy the ready-to-run command with your pairing secret:
 
 ```bash
-# Terminal UI (like `agy` CLI)
-bun run tui
-
-# One-shot Headless CLI
-bun run headless "Summarize this repository"
-
-# Inspect the full composed Cordis plugin tree
-bun run dump-config
-
-# Run automated verification (boots real @deepseek-ai/dsh web server)
-bun test      # or: npm test
+git clone https://github.com/tannal/antigravity-dsh.git && cd antigravity-dsh && bun install
+DEEPSEEK_API_KEY=sk-your-key bun run daemon -- --name gpu-box --hub http://<your-hub-ip>:3000 --secret <your-hub-secret>
 ```
 
-### Updating Upstream DeepSeek Harness
+The remote machine connects outbound to your Hub and **instantly lights up green in your left Fleet Rail** — click it to drive the remote agent directly from your laptop!
 
-Because `@deepseek-ai/dsh` is a clean npm dependency (not a vendored fork), upgrading to the latest upstream DeepSeek Harness release is just:
+#### Mode B: Direct Daemon (Tailscale / LAN / SSH Tunnel)
 
 ```bash
-bun update @deepseek-ai/dsh
+DEEPSEEK_API_KEY=sk-your-key bun run daemon -- --name vps-1 --host 0.0.0.0 --port 4100 --secret mysecret
 ```
+
+Then click **`+ Remote Machine` → Option 2** in your Mission Control UI and add `http://<remote-ip>:4100` + `mysecret`.
 
 ---
 
-## Repository Layout
+## Other CLI Modes
 
-- [`package.json`](package.json) — Pins `@deepseek-ai/dsh` + local workspace plugin `@antigravity-oss/ui-brand-antigravity`
-- [`antigravity.patch.yml`](antigravity.patch.yml) — Cordis patch overlay (persona, brand replacement, browser dock, SQLite session search, port 3000)
-- [`packages/ui-brand-antigravity/`](packages/ui-brand-antigravity/) — Native DSH dual-face Cordis client plugin (`sidebar.brand.mark`, `sidebar.brand.name`, `conversation.hero.brand.mark`, `conversation.hero.frame`)
-- [`bin/antigravity.mjs`](bin/antigravity.mjs) — Unified launcher (`web`, `tui`, `headless`, `sdk`, `acp`, `plugin`)
-- [`tests/smoke.test.mjs`](tests/smoke.test.mjs) — Live end-to-end test against the real `@deepseek-ai/dsh` web server
+```bash
+bun run single     # Boot single-machine web UI without Mission Control fleet shell
+bun run tui        # Terminal UI (like `agy` CLI)
+bun run headless "Run tests and summarize failures"
+bun test           # End-to-end test (Hub + Remote Daemon over Reverse Tunnel)
+```
 
 ## License
 

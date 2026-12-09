@@ -32,8 +32,11 @@
 - id: ui-account-notifications
   disabled: true
 
-# 3. Disable the official DeepSeek whale brand so `@antigravity-oss/ui-brand-antigravity`
-#    (mounted by bin/antigravity.mjs with its resolved absolute path) owns all brand slots.
+# 3. Disable DeepSeek Harness self-dev context & official whale brand so the assistant
+#    and UI belong cleanly to Antigravity.
+- id: harness-dev-context
+  disabled: true
+
 - id: ui-brand-official
   disabled: true
 

@@ -1,72 +1,83 @@
 #!/usr/bin/env node
 /**
- * Antigravity OSS Launcher (`bun start` / `npm start`)
+ * Antigravity OSS Launcher (`bun start` / `antigravity`)
  *
- * Boots the real `@deepseek-ai/dsh` npm dependency with the Antigravity
- * Cordis patch overlay (`antigravity.patch.yml`).
+ * Modes:
+ *   hub (default)  — Launch Multi-Machine Antigravity Mission Control (`http://127.0.0.1:3000`)
+ *   daemon         — Start Remote Control Daemon on a remote machine (Reverse Tunnel or Direct)
+ *   single         — Boot single-machine `@deepseek-ai/dsh web` directly (no fleet shell)
+ *   tui / headless / sdk / acp / plugin — Forward directly to `@deepseek-ai/dsh` with Antigravity overlay
  */
 
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { startRemoteDaemon } from '../src/daemon.mjs';
+import { DSH_BIN, ensureBrandPatch, PATCH_PATH } from '../src/dsh-runner.mjs';
+import { startMissionControlHub } from '../src/hub.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, '..');
-const patchPath = path.join(rootDir, 'antigravity.patch.yml');
-const dshBin = path.join(rootDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
-const brandEntryUrl = pathToFileURL(
-  path.join(rootDir, 'packages', 'ui-brand-antigravity', 'lib', 'index.js'),
-).href;
-
-const userArgs = process.argv.slice(2);
-const mode = ['web', 'tui', 'headless', 'sdk', 'acp', 'plugin'].includes(userArgs[0] || '')
-  ? userArgs[0]
-  : 'web';
-const restArgs = mode === userArgs[0] ? userArgs.slice(1) : userArgs;
-
-const dshHome = process.env.DSH_HOME || process.env.AGY_HOME || path.join(os.homedir(), '.antigravity-dsh');
-fs.mkdirSync(dshHome, { recursive: true });
-const brandPatchPath = path.join(dshHome, 'antigravity-brand.patch.yml');
-fs.writeFileSync(
-  brandPatchPath,
-  `- insert:\n    - id: ui-brand-antigravity\n      name: ${JSON.stringify(brandEntryUrl)}\n`,
-  'utf8',
-);
-
-const env = {
-  ...process.env,
-  DSH_HOME: dshHome,
-  DSH_CLIENT_TITLE: process.env.DSH_CLIENT_TITLE || 'Antigravity',
-};
-
-const finalArgs =
-  mode === 'plugin'
-    ? ['plugin', ...restArgs]
-    : [mode, '--patch', patchPath, '--patch', brandPatchPath, ...restArgs];
-
-if (mode === 'web' && !restArgs.includes('--dump-config') && !restArgs.includes('--help')) {
-  console.log('');
-  console.log('  ✦ Antigravity OSS (powered by @deepseek-ai/dsh)');
-  console.log(`  ➜ Patch: ${patchPath}`);
-  console.log(`  ➜ Home:  ${env.DSH_HOME}`);
-  console.log('');
+function parseFlagValue(args, flag) {
+  const i = args.indexOf(flag);
+  return i >= 0 && args[i + 1] ? args[i + 1] : undefined;
 }
 
-// Launch with node (works seamlessly whether invoked via `bun start` or `npm start`)
-const child = spawn(process.execPath, [dshBin, ...finalArgs], {
-  stdio: 'inherit',
-  env,
-});
+const rawArgs = process.argv.slice(2);
+const knownModes = new Set(['hub', 'daemon', 'single', 'web', 'tui', 'headless', 'sdk', 'acp', 'plugin']);
+const mode = knownModes.has(rawArgs[0] || '') ? rawArgs[0] : 'hub';
+const restArgs = knownModes.has(rawArgs[0] || '') ? rawArgs.slice(1) : rawArgs;
 
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    child.kill(sig);
+if (mode === 'hub') {
+  const host = parseFlagValue(restArgs, '--host') || process.env.HOST || '127.0.0.1';
+  const portRaw = parseFlagValue(restArgs, '--port');
+  const port = portRaw !== undefined ? Number(portRaw) : Number(process.env.PORT || 3000);
+  const secret = parseFlagValue(restArgs, '--secret') || process.env.AGY_HUB_SECRET;
+
+  const hub = await startMissionControlHub({ host, port, secret });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, async () => {
+      await hub.stop();
+      process.exit(0);
+    });
+  }
+} else if (mode === 'daemon') {
+  const name = parseFlagValue(restArgs, '--name') || os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 28);
+  const hub = parseFlagValue(restArgs, '--hub') || process.env.AGY_HUB_URL || '';
+  const secret = parseFlagValue(restArgs, '--secret') || process.env.AGY_SECRET || '';
+  const host = parseFlagValue(restArgs, '--host') || (hub ? '127.0.0.1' : '0.0.0.0');
+  const portRaw = parseFlagValue(restArgs, '--port');
+  const port = portRaw !== undefined ? Number(portRaw) : hub ? 0 : 4100;
+  const workspace = parseFlagValue(restArgs, '--workspace') || process.cwd();
+
+  const daemon = await startRemoteDaemon({ name, hub, secret, host, port, workspace });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, async () => {
+      await daemon.stop();
+      process.exit(0);
+    });
+  }
+} else {
+  // Direct pass-through to @deepseek-ai/dsh (single/web/tui/headless/sdk/acp/plugin)
+  const dshMode = mode === 'single' ? 'web' : mode;
+  const dshHome = process.env.DSH_HOME || process.env.AGY_HOME || path.join(os.homedir(), '.antigravity-dsh');
+  const brandPatchPath = ensureBrandPatch(dshHome);
+
+  const env = {
+    ...process.env,
+    DSH_HOME: dshHome,
+    DSH_CLIENT_TITLE: process.env.DSH_CLIENT_TITLE || 'Antigravity',
+  };
+
+  const finalArgs =
+    dshMode === 'plugin'
+      ? ['plugin', ...restArgs]
+      : [dshMode, '--patch', PATCH_PATH, '--patch', brandPatchPath, ...restArgs];
+
+  const child = spawn(process.execPath, [DSH_BIN, ...finalArgs], { stdio: 'inherit', env });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => child.kill(sig));
+  }
+  child.on('exit', (code, signal) => {
+    if (signal) process.kill(process.pid, signal);
+    process.exit(code ?? 0);
   });
 }
-
-child.on('exit', (code, signal) => {
-  if (signal) process.kill(process.pid, signal);
-  process.exit(code ?? 0);
-});
