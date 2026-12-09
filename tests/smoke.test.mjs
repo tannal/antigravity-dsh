@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import WebSocket from 'ws';
 import { startRemoteDaemon } from '../src/daemon.mjs';
 import { startMissionControlHub } from '../src/hub.mjs';
 import { startRelayServer } from '../src/relay.mjs';
@@ -165,6 +166,28 @@ test('Thin Central Relay Server bridges Hub and Daemon (both outbound WSS) end-t
     assert.equal(res.status, 200, `Expected relayed /nodes/a17-relay/ HTTP 200, got ${res.status}`);
     const html = await res.text();
     assert.match(html, /@antigravity-oss\/ui-brand-antigravity/);
+
+    // Verify DSH WebSocket (/api/remote.mux) works on BOTH local and relayed remote nodes!
+    for (const wsPath of ['/nodes/local/api/remote.mux', '/nodes/a17-relay/api/remote.mux']) {
+      const wsUrl = `${hub.url.replace(/^http/, 'ws')}${wsPath}`;
+      const opened = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        const t = setTimeout(() => {
+          ws.close();
+          reject(new Error(`WebSocket ${wsPath} timed out`));
+        }, 5000);
+        ws.on('open', () => {
+          clearTimeout(t);
+          ws.close();
+          resolve(true);
+        });
+        ws.on('error', (err) => {
+          clearTimeout(t);
+          reject(err);
+        });
+      });
+      assert.equal(opened, true, `Expected ${wsPath} WebSocket to connect`);
+    }
   } finally {
     if (daemon) await daemon.stop();
     if (hub) await hub.stop();

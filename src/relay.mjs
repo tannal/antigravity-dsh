@@ -243,13 +243,17 @@ export async function startRelayServer(opts = {}) {
             return;
           }
 
-          // Relay response frames back to the requesting Hub
+          // Relay HTTP/SSE and WebSocket frames back to the requesting Hub
           if (
             msg.toHubId &&
             (msg.type === 'res_head' ||
               msg.type === 'res_chunk' ||
               msg.type === 'res_end' ||
-              msg.type === 'res_error')
+              msg.type === 'res_error' ||
+              msg.type === 'ws_opened' ||
+              msg.type === 'ws_msg' ||
+              msg.type === 'ws_close' ||
+              msg.type === 'ws_error')
           ) {
             const hub = fleet.hubs.get(msg.toHubId);
             if (hub && hub.ws.readyState === 1) {
@@ -358,6 +362,40 @@ export async function startRelayServer(opts = {}) {
                 error: `Relay forward failed: ${err}`,
               }),
             );
+          }
+          return;
+        }
+
+        // Forward multiplexed WebSocket frames (e.g. DSH /api/remote.mux) Hub -> Daemon
+        if (
+          (msg.type === 'ws_open' || msg.type === 'ws_msg' || msg.type === 'ws_close') &&
+          msg.targetNodeId
+        ) {
+          const daemon = fleet.daemons.get(msg.targetNodeId);
+          if (!daemon || daemon.ws.readyState !== 1) {
+            if (msg.type === 'ws_open') {
+              ws.send(
+                JSON.stringify({
+                  type: 'ws_error',
+                  wsId: msg.wsId,
+                  error: `Daemon "${msg.targetNodeId}" is offline on relay`,
+                }),
+              );
+            }
+            return;
+          }
+          try {
+            daemon.ws.send(JSON.stringify({ ...msg, fromHubId: hubId }));
+          } catch (err) {
+            if (msg.type === 'ws_open') {
+              ws.send(
+                JSON.stringify({
+                  type: 'ws_error',
+                  wsId: msg.wsId,
+                  error: `Relay WS forward failed: ${err}`,
+                }),
+              );
+            }
           }
           return;
         }

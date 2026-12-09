@@ -18,9 +18,125 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
 import { connectWebSocket } from './ws-connect.mjs';
+
+function createTunneledWsManager(dsh) {
+  // key: `${fromHubId || 'hub'}:${wsId}` -> { upstream, pending: Array<{data, isBinary}> }
+  const sessions = new Map();
+
+  function handleMessage(ctrlWs, msg) {
+    const key = `${msg.fromHubId || 'hub'}:${msg.wsId}`;
+    const routeExtra = msg.fromHubId ? { toHubId: msg.fromHubId } : {};
+
+    if (msg.type === 'ws_open') {
+      const wsOrigin = dsh.origin.replace(/^http/, 'ws');
+      const targetUrl = `${wsOrigin}${msg.path || '/'}`;
+      const headers = { origin: dsh.origin };
+      if (dsh.cookie) headers.cookie = dsh.cookie;
+
+      const upstream = new WebSocket(targetUrl, msg.protocols || undefined, { headers });
+      const entry = { upstream, pending: [] };
+      sessions.set(key, entry);
+
+      upstream.on('open', () => {
+        if (ctrlWs.readyState === WebSocket.OPEN) {
+          ctrlWs.send(JSON.stringify({ type: 'ws_opened', wsId: msg.wsId, ...routeExtra }));
+        }
+        for (const item of entry.pending) {
+          try {
+            upstream.send(item.data, { binary: item.isBinary });
+          } catch {}
+        }
+        entry.pending = [];
+      });
+
+      upstream.on('message', (data, isBinary) => {
+        if (ctrlWs.readyState !== WebSocket.OPEN) return;
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        ctrlWs.send(
+          JSON.stringify({
+            type: 'ws_msg',
+            wsId: msg.wsId,
+            ...routeExtra,
+            isBinary: Boolean(isBinary),
+            dataBase64: buf.toString('base64'),
+          }),
+        );
+      });
+
+      upstream.on('close', (code, reason) => {
+        sessions.delete(key);
+        if (ctrlWs.readyState === WebSocket.OPEN) {
+          ctrlWs.send(
+            JSON.stringify({
+              type: 'ws_close',
+              wsId: msg.wsId,
+              ...routeExtra,
+              code: code || 1000,
+              reason: reason ? reason.toString('utf8') : '',
+            }),
+          );
+        }
+      });
+
+      upstream.on('error', (err) => {
+        sessions.delete(key);
+        if (ctrlWs.readyState === WebSocket.OPEN) {
+          ctrlWs.send(
+            JSON.stringify({
+              type: 'ws_error',
+              wsId: msg.wsId,
+              ...routeExtra,
+              error: String(err),
+            }),
+          );
+        }
+      });
+      return true;
+    }
+
+    if (msg.type === 'ws_msg') {
+      const entry = sessions.get(key);
+      if (!entry) return true;
+      const buf = Buffer.from(msg.dataBase64 || '', 'base64');
+      const payload = msg.isBinary ? buf : buf.toString('utf8');
+      if (entry.upstream.readyState === WebSocket.OPEN) {
+        try {
+          entry.upstream.send(payload, { binary: Boolean(msg.isBinary) });
+        } catch {}
+      } else if (entry.upstream.readyState === WebSocket.CONNECTING) {
+        entry.pending.push({ data: payload, isBinary: Boolean(msg.isBinary) });
+      }
+      return true;
+    }
+
+    if (msg.type === 'ws_close') {
+      const entry = sessions.get(key);
+      if (entry) {
+        sessions.delete(key);
+        try {
+          entry.upstream.close();
+        } catch {}
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function closeAll() {
+    for (const entry of sessions.values()) {
+      try {
+        entry.upstream.close();
+      } catch {}
+    }
+    sessions.clear();
+  }
+
+  return { handleMessage, closeAll };
+}
 
 function collectDirectCandidates(boundPort, secret) {
   if (!boundPort) return [];
@@ -172,7 +288,10 @@ export async function startRemoteDaemon(rawOpts = {}) {
   let reconnectTimer = null;
   let relayReconnectTimer = null;
 
-  // Mode B: Direct authenticated HTTP+SSE proxy server (also enables P2P direct upgrade when paired with --relay)
+  const directWss = new WebSocketServer({ noServer: true });
+  const wsManager = createTunneledWsManager(dsh);
+
+  // Mode B: Direct authenticated HTTP+SSE+WS proxy server (also enables P2P direct upgrade when paired with --relay)
   if (!hasOutbound || opts.port > 0) {
     directServer = http.createServer(async (req, res) => {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -245,6 +364,51 @@ export async function startRemoteDaemon(rawOpts = {}) {
       }
     });
 
+    directServer.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const providedSecret = req.headers['x-agy-secret'] || url.searchParams.get('secret') || '';
+      if (opts.secret && providedSecret !== opts.secret) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      directWss.handleUpgrade(req, socket, head, (clientWs) => {
+        const wsOrigin = dsh.origin.replace(/^http/, 'ws');
+        const headers = { origin: dsh.origin };
+        if (dsh.cookie) headers.cookie = dsh.cookie;
+        const upstreamWs = new WebSocket(`${wsOrigin}${url.pathname}${url.search}`, { headers });
+        const pending = [];
+
+        upstreamWs.on('open', () => {
+          for (const item of pending) upstreamWs.send(item.data, { binary: item.isBinary });
+          pending.length = 0;
+        });
+        upstreamWs.on('message', (data, isBinary) => {
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(isBinary ? data : data.toString('utf8'), { binary: isBinary });
+          }
+        });
+        upstreamWs.on('close', () => {
+          try { clientWs.close(); } catch {}
+        });
+        upstreamWs.on('error', () => {
+          try { clientWs.close(); } catch {}
+        });
+
+        clientWs.on('message', (data, isBinary) => {
+          const payload = isBinary ? data : data.toString('utf8');
+          if (upstreamWs.readyState === WebSocket.OPEN) {
+            upstreamWs.send(payload, { binary: isBinary });
+          } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+            pending.push({ data: payload, isBinary });
+          }
+        });
+        clientWs.on('close', () => {
+          try { upstreamWs.close(); } catch {}
+        });
+      });
+    });
+
     await new Promise((resolve) => directServer.listen(opts.port, opts.host, resolve));
   }
 
@@ -287,10 +451,13 @@ export async function startRemoteDaemon(rawOpts = {}) {
         ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), telemetry, directCandidates }));
       } else if (msg.type === 'http_req') {
         void handleTunneledHttpRequest(ws, dsh, msg);
+      } else {
+        wsManager.handleMessage(ws, msg);
       }
     });
 
     ws.on('close', () => {
+      wsManager.closeAll();
       if (!stopped) {
         reconnectTimer = setTimeout(connectTunnel, 3000);
       }
@@ -354,10 +521,13 @@ export async function startRemoteDaemon(rawOpts = {}) {
             signal: { type: 'candidates', directCandidates },
           }),
         );
+      } else {
+        wsManager.handleMessage(ws, msg);
       }
     });
 
     ws.on('close', () => {
+      wsManager.closeAll();
       if (!stopped) {
         relayReconnectTimer = setTimeout(connectRelay, 3000);
       }
@@ -393,6 +563,7 @@ export async function startRemoteDaemon(rawOpts = {}) {
     dsh,
     async stop() {
       stopped = true;
+      wsManager.closeAll();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (relayReconnectTimer) clearTimeout(relayReconnectTimer);
       try {

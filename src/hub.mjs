@@ -17,7 +17,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
 import { connectWebSocket } from './ws-connect.mjs';
 
@@ -196,7 +196,7 @@ export async function startMissionControlHub(opts = {}) {
     }
   };
 
-  // Active tunnel connections: nodeId -> { ws, inflight: Map<reqId, ServerResponse> }
+  // Active tunnel connections: nodeId -> { ws, inflight: Map<reqId, ServerResponse>, wsClients: Map<wsId, WebSocket> }
   const tunnels = new Map();
 
   // Outbound connection to Thin Central Control & Relay Server (Tailscale DERP / RustDesk style)
@@ -207,6 +207,7 @@ export async function startMissionControlHub(opts = {}) {
     stopped: false,
     reconnectTimer: null,
     inflight: new Map(), // reqId -> ServerResponse
+    wsClients: new Map(), // wsId -> browser WebSocket
   };
 
   async function probeP2PDirect(node) {
@@ -289,6 +290,12 @@ export async function startMissionControlHub(opts = {}) {
       } catch {}
     }
     relayState.inflight.clear();
+    for (const cws of relayState.wsClients.values()) {
+      try {
+        cws.close();
+      } catch {}
+    }
+    relayState.wsClients.clear();
   }
 
   function connectRelay() {
@@ -337,6 +344,22 @@ export async function startMissionControlHub(opts = {}) {
         return;
       }
 
+      // Multiplexed WebSocket responses from Daemon via Relay -> Browser
+      if (msg.wsId && (msg.type === 'ws_msg' || msg.type === 'ws_close' || msg.type === 'ws_error' || msg.type === 'ws_opened')) {
+        const clientWs = relayState.wsClients.get(msg.wsId);
+        if (!clientWs) return;
+        if (msg.type === 'ws_msg' && clientWs.readyState === WebSocket.OPEN) {
+          const buf = Buffer.from(msg.dataBase64 || '', 'base64');
+          clientWs.send(msg.isBinary ? buf : buf.toString('utf8'), { binary: Boolean(msg.isBinary) });
+        } else if (msg.type === 'ws_close' || msg.type === 'ws_error') {
+          relayState.wsClients.delete(msg.wsId);
+          try {
+            clientWs.close();
+          } catch {}
+        }
+        return;
+      }
+
       const targetRes = relayState.inflight.get(msg.reqId);
       if (!targetRes) return;
       if (msg.type === 'res_head') {
@@ -369,6 +392,12 @@ export async function startMissionControlHub(opts = {}) {
         } catch {}
       }
       relayState.inflight.clear();
+      for (const cws of relayState.wsClients.values()) {
+        try {
+          cws.close();
+        } catch {}
+      }
+      relayState.wsClients.clear();
       for (const node of nodes.values()) {
         if (node.kind === 'relay') {
           node.online = false;
@@ -512,6 +541,12 @@ export async function startMissionControlHub(opts = {}) {
     const pathname = url.pathname;
 
     // 1. Antigravity Mission Control Shell UI
+    if (req.method === 'GET' && pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(fs.readFileSync(HUB_UI_PATH));
@@ -712,8 +747,52 @@ export async function startMissionControlHub(opts = {}) {
     res.end('Not Found');
   });
 
-  // WebSocket Reverse Tunnel Server for Remote Daemons (`/api/hub/tunnel`)
+  // WebSocket Reverse Tunnel Server (`/api/hub/tunnel`) + Node WebSocket Proxy (`/nodes/<id>/...`)
   const wss = new WebSocketServer({ noServer: true });
+
+  function pipeDirectWs(clientWs, targetUrl, extraHeaders) {
+    const upstreamWs = new WebSocket(targetUrl, { headers: extraHeaders });
+    const pending = [];
+
+    upstreamWs.on('open', () => {
+      for (const item of pending) {
+        try {
+          upstreamWs.send(item.data, { binary: item.isBinary });
+        } catch {}
+      }
+      pending.length = 0;
+    });
+    upstreamWs.on('message', (data, isBinary) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(isBinary ? data : data.toString('utf8'), { binary: isBinary });
+      }
+    });
+    upstreamWs.on('close', () => {
+      try {
+        clientWs.close();
+      } catch {}
+    });
+    upstreamWs.on('error', () => {
+      try {
+        clientWs.close();
+      } catch {}
+    });
+
+    clientWs.on('message', (data, isBinary) => {
+      const payload = isBinary ? data : data.toString('utf8');
+      if (upstreamWs.readyState === WebSocket.OPEN) {
+        upstreamWs.send(payload, { binary: isBinary });
+      } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+        pending.push({ data: payload, isBinary });
+      }
+    });
+    clientWs.on('close', () => {
+      try {
+        upstreamWs.close();
+      } catch {}
+    });
+  }
+
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url || '/', `http://127.0.0.1:${actualPort}`);
     if (url.pathname === '/api/hub/tunnel') {
@@ -727,7 +806,8 @@ export async function startMissionControlHub(opts = {}) {
         const rawName = url.searchParams.get('name') || 'remote';
         const nodeId = safeNodeId(rawName);
         const inflight = new Map();
-        tunnels.set(nodeId, { ws, inflight });
+        const wsClients = new Map();
+        tunnels.set(nodeId, { ws, inflight, wsClients });
 
         const node = {
           id: nodeId,
@@ -755,6 +835,21 @@ export async function startMissionControlHub(opts = {}) {
             writeNodeCache(node);
             persistFleet();
             broadcastFleet();
+            return;
+          }
+
+          if (msg.wsId && (msg.type === 'ws_msg' || msg.type === 'ws_close' || msg.type === 'ws_error' || msg.type === 'ws_opened')) {
+            const clientWs = wsClients.get(msg.wsId);
+            if (!clientWs) return;
+            if (msg.type === 'ws_msg' && clientWs.readyState === WebSocket.OPEN) {
+              const buf = Buffer.from(msg.dataBase64 || '', 'base64');
+              clientWs.send(msg.isBinary ? buf : buf.toString('utf8'), { binary: Boolean(msg.isBinary) });
+            } else if (msg.type === 'ws_close' || msg.type === 'ws_error') {
+              wsClients.delete(msg.wsId);
+              try {
+                clientWs.close();
+              } catch {}
+            }
             return;
           }
 
@@ -787,11 +882,124 @@ export async function startMissionControlHub(opts = {}) {
             } catch {}
           }
           inflight.clear();
+          for (const cws of wsClients.values()) {
+            try {
+              cws.close();
+            } catch {}
+          }
+          wsClients.clear();
           if (tunnels.get(nodeId)?.ws === ws) tunnels.delete(nodeId);
           node.online = false;
           writeNodeCache(node);
           broadcastFleet();
         });
+      });
+      return;
+    }
+
+    // Proxy Node WebSockets (e.g. `@deepseek-ai/dsh` `/nodes/<nodeId>/api/remote.mux`)
+    const nodeWsMatch = url.pathname.match(/^\/nodes\/([^/]+)(\/.*)$/);
+    if (nodeWsMatch) {
+      const nodeId = decodeURIComponent(nodeWsMatch[1]);
+      const strippedPath = `${nodeWsMatch[2]}${url.search}`;
+      const node = nodes.get(nodeId);
+      if (!node) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (clientWs) => {
+        if (node.kind === 'local') {
+          const wsOrigin = node.origin.replace(/^http/, 'ws');
+          pipeDirectWs(clientWs, `${wsOrigin}${strippedPath}`, {
+            cookie: node.cookie,
+            origin: node.origin,
+          });
+          return;
+        }
+
+        if (node.kind === 'direct' || (node.kind === 'relay' && node.p2pDirect?.url)) {
+          const baseUrl = node.kind === 'direct' ? node.url : node.p2pDirect.url;
+          const secret = node.kind === 'direct' ? node.secret : node.p2pDirect.secret;
+          const wsBase = baseUrl.replace(/^http/, 'ws');
+          pipeDirectWs(clientWs, `${wsBase}${strippedPath}`, secret ? { 'x-agy-secret': secret } : {});
+          return;
+        }
+
+        if (node.kind === 'tunnel') {
+          const tun = tunnels.get(nodeId);
+          if (!tun || tun.ws.readyState !== 1) {
+            clientWs.close(1013, 'Tunnel offline');
+            return;
+          }
+          const wsId = `ws_${crypto.randomBytes(6).toString('hex')}`;
+          tun.wsClients.set(wsId, clientWs);
+          tun.ws.send(JSON.stringify({ type: 'ws_open', wsId, path: strippedPath }));
+
+          clientWs.on('message', (data, isBinary) => {
+            if (tun.ws.readyState !== 1) return;
+            const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+            tun.ws.send(
+              JSON.stringify({
+                type: 'ws_msg',
+                wsId,
+                isBinary: Boolean(isBinary),
+                dataBase64: buf.toString('base64'),
+              }),
+            );
+          });
+          clientWs.on('close', () => {
+            tun.wsClients.delete(wsId);
+            if (tun.ws.readyState === 1) {
+              tun.ws.send(JSON.stringify({ type: 'ws_close', wsId }));
+            }
+          });
+          return;
+        }
+
+        if (node.kind === 'relay') {
+          if (!relayState.ws || relayState.ws.readyState !== 1) {
+            clientWs.close(1013, 'Relay offline');
+            return;
+          }
+          const wsId = `ws_${crypto.randomBytes(6).toString('hex')}`;
+          relayState.wsClients.set(wsId, clientWs);
+          relayState.ws.send(
+            JSON.stringify({
+              type: 'ws_open',
+              targetNodeId: nodeId,
+              wsId,
+              path: strippedPath,
+            }),
+          );
+
+          clientWs.on('message', (data, isBinary) => {
+            if (!relayState.ws || relayState.ws.readyState !== 1) return;
+            const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+            relayState.ws.send(
+              JSON.stringify({
+                type: 'ws_msg',
+                targetNodeId: nodeId,
+                wsId,
+                isBinary: Boolean(isBinary),
+                dataBase64: buf.toString('base64'),
+              }),
+            );
+          });
+          clientWs.on('close', () => {
+            relayState.wsClients.delete(wsId);
+            if (relayState.ws && relayState.ws.readyState === 1) {
+              relayState.ws.send(
+                JSON.stringify({
+                  type: 'ws_close',
+                  targetNodeId: nodeId,
+                  wsId,
+                }),
+              );
+            }
+          });
+        }
       });
       return;
     }
