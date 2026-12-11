@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
+import { E2EE_SUITE, randomBase64Url, verifyAuthProof } from './e2ee.mjs';
 
 function safeId(raw, fallback = 'node') {
   return (
@@ -89,9 +90,13 @@ export async function startRelayServer(opts = {}) {
       id: d.id,
       name: d.name,
       online: true,
-      observedIp: d.observedIp,
+      observedIp: d.e2eeMeta ? undefined : d.observedIp,
       telemetry: d.telemetry || {},
       directCandidates: d.directCandidates || [],
+      e2eeSuite: d.e2eeSuite || undefined,
+      e2eePub: d.e2eePub || undefined,
+      e2eeAuth: d.e2eeAuth || undefined,
+      e2eeMeta: d.e2eeMeta || undefined,
       capabilities: d.capabilities || {},
       contextMeta: d.contextMeta || {},
       connectedAt: d.connectedAt,
@@ -132,6 +137,8 @@ export async function startRelayServer(opts = {}) {
           ok: true,
           service: 'antigravity-relay',
           mode: 'thin-control-and-relay',
+          e2ee: E2EE_SUITE,
+          authModes: ['challenge-hmac-sha256', 'token-legacy'],
           fleets: fleets.size,
           daemons: daemonCount,
           hubs: hubCount,
@@ -157,6 +164,7 @@ export async function startRelayServer(opts = {}) {
 
     const role = url.searchParams.get('role') || '';
     const fleetId = safeId(url.searchParams.get('fleet') || 'default', 'default');
+    const authMode = url.searchParams.get('auth') || '';
     const token =
       url.searchParams.get('token') ||
       (typeof req.headers['x-agy-token'] === 'string' ? req.headers['x-agy-token'] : '');
@@ -169,23 +177,12 @@ export async function startRelayServer(opts = {}) {
       return;
     }
 
-    const authResult = await authHook({
-      role,
-      fleet: fleetId,
-      token,
-      nodeId,
-      name: rawName,
-      req,
-      serverToken,
-      fleetTokens,
-    });
-    if (!authResult?.ok) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
+    const expectedTokenForFleet =
+      fleetTokens && Object.keys(fleetTokens).length > 0
+        ? fleetTokens[fleetId] || ''
+        : serverToken || '';
 
-    wss.handleUpgrade(req, socket, head, (ws) => {
+    const admitPeer = (ws, authResult) => {
       const fleet = getFleet(fleetId);
       const observedIp = getClientIp(req);
       const nowIso = new Date().toISOString();
@@ -206,6 +203,10 @@ export async function startRelayServer(opts = {}) {
           observedIp,
           telemetry: {},
           directCandidates: [],
+          e2eeSuite: '',
+          e2eePub: '',
+          e2eeAuth: '',
+          e2eeMeta: null,
           capabilities: {},
           contextMeta: {},
           principal: authResult.principal,
@@ -234,8 +235,17 @@ export async function startRelayServer(opts = {}) {
           }
 
           if (msg.type === 'hello' || msg.type === 'pong') {
-            entry.telemetry = msg.telemetry || entry.telemetry;
-            if (Array.isArray(msg.directCandidates)) entry.directCandidates = msg.directCandidates;
+            if (msg.e2eeMeta) {
+              entry.e2eeMeta = msg.e2eeMeta;
+              entry.telemetry = {};
+              entry.directCandidates = [];
+            } else {
+              if (msg.telemetry) entry.telemetry = msg.telemetry;
+              if (Array.isArray(msg.directCandidates)) entry.directCandidates = msg.directCandidates;
+            }
+            if (typeof msg.e2eePub === 'string' && msg.e2eePub) entry.e2eePub = msg.e2eePub;
+            if (typeof msg.e2eeAuth === 'string' && msg.e2eeAuth) entry.e2eeAuth = msg.e2eeAuth;
+            if (typeof msg.e2eeSuite === 'string' && msg.e2eeSuite) entry.e2eeSuite = msg.e2eeSuite;
             if (msg.capabilities) entry.capabilities = msg.capabilities;
             if (msg.contextMeta) entry.contextMeta = msg.contextMeta;
             entry.lastSeenAt = new Date().toISOString();
@@ -243,7 +253,26 @@ export async function startRelayServer(opts = {}) {
             return;
           }
 
-          // Relay HTTP/SSE and WebSocket frames back to the requesting Hub
+          // Blind E2EE envelope forwarding (Daemon -> Hub): Relay never sees inner payload
+          if (msg.type === 'e2ee' && msg.toHubId) {
+            const hub = fleet.hubs.get(msg.toHubId);
+            if (hub && hub.ws.readyState === 1) {
+              try {
+                hub.ws.send(
+                  JSON.stringify({
+                    type: 'e2ee',
+                    fromNodeId: nodeId,
+                    seq: msg.seq,
+                    iv: msg.iv,
+                    ct: msg.ct,
+                  }),
+                );
+              } catch {}
+            }
+            return;
+          }
+
+          // Legacy plaintext HTTP/SSE and WebSocket frames back to the requesting Hub
           if (
             msg.toHubId &&
             (msg.type === 'res_head' ||
@@ -326,6 +355,35 @@ export async function startRelayServer(opts = {}) {
 
         if (msg.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          return;
+        }
+
+        // Blind E2EE envelope forwarding (Hub -> Daemon): Relay never sees inner payload
+        if (msg.type === 'e2ee' && msg.targetNodeId) {
+          const daemon = fleet.daemons.get(msg.targetNodeId);
+          if (!daemon || daemon.ws.readyState !== 1) {
+            ws.send(
+              JSON.stringify({
+                type: 'e2ee_error',
+                targetNodeId: msg.targetNodeId,
+                error: `Daemon "${msg.targetNodeId}" is offline on relay`,
+              }),
+            );
+            return;
+          }
+          try {
+            daemon.ws.send(
+              JSON.stringify({
+                type: 'e2ee',
+                fromHubId: hubId,
+                hubPub: msg.hubPub,
+                hubAuth: msg.hubAuth,
+                seq: msg.seq,
+                iv: msg.iv,
+                ct: msg.ct,
+              }),
+            );
+          } catch {}
           return;
         }
 
@@ -419,10 +477,115 @@ export async function startRelayServer(opts = {}) {
 
       ws.on('close', () => {
         fleet.hubs.delete(hubId);
+        // Notify daemons in the same fleet so they drop cached E2EE session keys & WS channels
+        const notice = JSON.stringify({ type: 'hub_closed', hubId });
+        for (const d of fleet.daemons.values()) {
+          if (d.ws.readyState === 1) {
+            try {
+              d.ws.send(notice);
+            } catch {}
+          }
+        }
         if (fleet.daemons.size === 0 && fleet.hubs.size === 0) {
           fleets.delete(fleetId);
         }
       });
+    };
+
+    // Preferred auth: HMAC-SHA256 Challenge-Response (zero plaintext token on the wire)
+    if (authMode === 'challenge' && !token) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const nonce = randomBase64Url(32);
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try {
+              ws.close(4003, 'Auth challenge timed out');
+            } catch {}
+          }
+        }, 5000);
+
+        const onFirstMessage = async (raw) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ws.off('message', onFirstMessage);
+
+          let msg;
+          try {
+            msg = JSON.parse(raw.toString('utf8'));
+          } catch {
+            ws.close(4003, 'Invalid auth response');
+            return;
+          }
+
+          if (msg.type !== 'auth_response') {
+            ws.close(4003, 'Expected auth_response');
+            return;
+          }
+
+          let ok = false;
+          if (!expectedTokenForFleet && !(fleetTokens && Object.keys(fleetTokens).length > 0)) {
+            ok = true;
+          } else if (expectedTokenForFleet) {
+            ok = await verifyAuthProof(
+              expectedTokenForFleet,
+              { nonce, role, fleet: fleetId, name: rawName },
+              msg.proof,
+            );
+          }
+
+          if (!ok) {
+            ws.close(4003, 'Unauthorized');
+            return;
+          }
+
+          admitPeer(ws, { ok: true, principal: { fleet: fleetId, roleScope: 'fleet-member' } });
+        };
+
+        ws.on('message', onFirstMessage);
+        ws.once('close', () => {
+          settled = true;
+          clearTimeout(timer);
+        });
+
+        ws.send(
+          JSON.stringify({
+            type: 'auth_challenge',
+            nonce,
+            alg: 'HMAC-SHA256',
+          }),
+        );
+      });
+      return;
+    }
+
+    // Legacy token-in-query/header auth (kept for backwards compatibility unless strictAuth is set)
+    if (opts.strictAuth) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const authResult = await authHook({
+      role,
+      fleet: fleetId,
+      token,
+      nodeId,
+      name: rawName,
+      req,
+      serverToken,
+      fleetTokens,
+    });
+    if (!authResult?.ok) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      admitPeer(ws, authResult);
     });
   });
 

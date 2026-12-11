@@ -14,7 +14,8 @@ function loadConnection() {
   const server = storage?.getItem('relay-address') || '';
   const fleet = storage?.getItem('relay-fleet') || '';
   const token = storage?.getItem('relay-token') || '';
-  return server || token ? { server, fleet, token } : null;
+  const e2eeKey = storage?.getItem('relay-e2ee-key') || '';
+  return server || token ? { server, fleet, token, e2eeKey } : null;
 }
 
 function saveConnection(connection) {
@@ -22,12 +23,15 @@ function saveConnection(connection) {
   storage.setItem('relay-address', connection.server);
   storage.setItem('relay-fleet', connection.fleet);
   storage.setItem('relay-token', connection.token);
+  if (connection.e2eeKey) storage.setItem('relay-e2ee-key', connection.e2eeKey);
+  else storage.removeItem('relay-e2ee-key');
 }
 
 function forgetConnection() {
   storage?.removeItem('relay-address');
   storage?.removeItem('relay-fleet');
   storage?.removeItem('relay-token');
+  storage?.removeItem('relay-e2ee-key');
   client.disconnect();
   document.body.classList.remove('dsh-open');
   $('dsh').hidden = true;
@@ -35,6 +39,7 @@ function forgetConnection() {
   $('server').value = '';
   $('fleet').value = 'default';
   $('token').value = '';
+  if ($('e2eeKey')) $('e2eeKey').value = '';
   $('connection').hidden = false;
   $('warning').hidden = true;
   $('status').textContent = '已清除保存的连接信息';
@@ -45,6 +50,7 @@ function fillForm(saved) {
   $('server').value = saved.server || '';
   $('fleet').value = saved.fleet || 'default';
   $('token').value = saved.token || '';
+  if ($('e2eeKey')) $('e2eeKey').value = saved.e2eeKey || '';
   return Boolean(saved.server);
 }
 
@@ -72,17 +78,16 @@ async function connect({ auto = false } = {}) {
   const server = $('server').value.trim();
   const fleet = $('fleet').value.trim() || 'default';
   const token = $('token').value;
+  const e2eeKey = $('e2eeKey')?.value.trim() || '';
   if (!server) throw new Error('请输入 Relay 地址');
   if (!token) throw new Error('请输入 Relay Token');
-  const encrypted = /^(wss|https):\/\//i.test(server);
-  if (!auto && !encrypted && !confirm('WS 连接未加密，Token 和对话内容可能被读取。仍然连接？')) return false;
-  $('warning').hidden = encrypted;
+  $('warning').hidden = false;
 
-  $('status').textContent = '正在连接…';
+  $('status').textContent = '正在建立加密连接…';
   await ensureRelayWorker();
-  await client.connect(server, fleet, token);
-  saveConnection({ server, fleet, token });
-  $('status').textContent = '已连接 Relay，等待设备…';
+  await client.connect(server, fleet, token, e2eeKey);
+  saveConnection({ server, fleet, token, e2eeKey });
+  $('status').textContent = '🔒 已连接 Relay（E2EE），等待设备…';
   $('connection').hidden = true;
   return true;
 }

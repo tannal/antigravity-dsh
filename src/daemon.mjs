@@ -20,6 +20,17 @@ import http from 'node:http';
 import os from 'node:os';
 import WebSocket, { WebSocketServer } from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
+import {
+  E2EE_SUITE,
+  computeAuthProof,
+  decryptEnvelope,
+  deriveE2EESession,
+  encryptEnvelope,
+  encryptMetadata,
+  generateEphemeralKeyPair,
+  signEphemeralPub,
+  verifyEphemeralPub,
+} from './e2ee.mjs';
 import { connectWebSocket } from './ws-connect.mjs';
 
 function createTunneledWsManager(dsh) {
@@ -126,6 +137,18 @@ function createTunneledWsManager(dsh) {
     return false;
   }
 
+  function closeForHub(hubId) {
+    const prefix = `${hubId}:`;
+    for (const [key, entry] of sessions.entries()) {
+      if (key.startsWith(prefix)) {
+        sessions.delete(key);
+        try {
+          entry.upstream.close();
+        } catch {}
+      }
+    }
+  }
+
   function closeAll() {
     for (const entry of sessions.values()) {
       try {
@@ -135,7 +158,7 @@ function createTunneledWsManager(dsh) {
     sessions.clear();
   }
 
-  return { handleMessage, closeAll };
+  return { handleMessage, closeForHub, closeAll };
 }
 
 function collectDirectCandidates(boundPort, secret) {
@@ -166,6 +189,7 @@ function parseFlags(argv) {
     relay: process.env.AGY_RELAY_URL || '',
     fleet: process.env.AGY_FLEET || 'default',
     token: process.env.AGY_RELAY_TOKEN || '',
+    e2eeKey: process.env.AGY_E2EE_KEY || '',
     secret: process.env.AGY_SECRET || '',
     host: '127.0.0.1',
     port: 0,
@@ -178,6 +202,7 @@ function parseFlags(argv) {
     else if (a === '--relay' && argv[i + 1]) out.relay = argv[++i];
     else if (a === '--fleet' && argv[i + 1]) out.fleet = argv[++i];
     else if (a === '--token' && argv[i + 1]) out.token = argv[++i];
+    else if (a === '--e2ee-key' && argv[i + 1]) out.e2eeKey = argv[++i];
     else if (a === '--secret' && argv[i + 1]) out.secret = argv[++i];
     else if (a === '--host' && argv[i + 1]) out.host = argv[++i];
     else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
@@ -267,6 +292,8 @@ export async function startRemoteDaemon(rawOpts = {}) {
     relay: rawOpts.relay || '',
     fleet: rawOpts.fleet || 'default',
     token: rawOpts.token || rawOpts.secret || '',
+    e2eeKey: rawOpts.e2eeKey || process.env.AGY_E2EE_KEY || '',
+    allowPlaintextRelay: Boolean(rawOpts.allowPlaintextRelay),
     secret: rawOpts.secret || crypto.randomBytes(12).toString('hex'),
     host: rawOpts.host || (hasOutbound ? '127.0.0.1' : '0.0.0.0'),
     port: rawOpts.port ?? (hasOutbound ? 0 : 4100),
@@ -467,39 +494,139 @@ export async function startRemoteDaemon(rawOpts = {}) {
     });
   };
 
-  // Mode C: Outbound WSS connection to Thin Central Control & Relay Server
+  // Mode C: Outbound WSS connection to Thin Central Control & Relay Server (Challenge-Response + E2EE)
+  const e2eeSecret = opts.e2eeKey || opts.token;
   const connectRelay = () => {
     if (!opts.relay || stopped) return;
     const relayParsed = new URL(opts.relay);
     const wsProto =
       relayParsed.protocol === 'https:' || relayParsed.protocol === 'wss:' ? 'wss:' : 'ws:';
+    // Never place plaintext token in the URL; authenticate via HMAC-SHA256 challenge-response
     const wsUrl =
       `${wsProto}//${relayParsed.host}/ws/relay` +
       `?role=daemon&fleet=${encodeURIComponent(opts.fleet)}` +
       `&name=${encodeURIComponent(opts.name)}` +
-      `&token=${encodeURIComponent(opts.token)}`;
+      `&auth=challenge`;
 
     const ws = connectWebSocket(wsUrl);
     relayWs = ws;
 
-    ws.on('open', () => {
-      ws.send(
-        JSON.stringify({
-          type: 'hello',
-          name: opts.name,
+    let assignedNodeId = opts.name.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').slice(0, 32) || 'daemon';
+    let ephKeyPair = null;
+    let cachedE2eeMeta = null;
+    // fromHubId -> { session, transport }
+    const hubE2eeSessions = new Map();
+
+    const createEncryptedTransport = (fromHubId, session) => ({
+      get readyState() {
+        return ws.readyState;
+      },
+      send(jsonStr) {
+        let innerObj;
+        try {
+          innerObj = JSON.parse(jsonStr);
+        } catch {
+          return;
+        }
+        const { toHubId: _drop, ...cleanInner } = innerObj;
+        session.sendChain = session.sendChain
+          .then(async () => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const env = await encryptEnvelope(session, 'd2h', cleanInner);
+            ws.send(JSON.stringify({ type: 'e2ee', toHubId: fromHubId, ...env }));
+          })
+          .catch(() => {});
+      },
+    });
+
+    const announceHello = async () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (e2eeSecret) {
+        ephKeyPair = await generateEphemeralKeyPair();
+        const e2eeAuth = await signEphemeralPub(e2eeSecret, 'daemon', {
+          fleet: opts.fleet,
+          peerId: assignedNodeId,
+          pubB64: ephKeyPair.pubB64,
+        });
+        cachedE2eeMeta = await encryptMetadata(e2eeSecret, opts.fleet, assignedNodeId, {
           telemetry,
           directCandidates,
-          capabilities: {
-            engine: '@deepseek-ai/dsh',
-            p2pDirectProbe: directCandidates.length > 0,
-            relayHttpStream: true,
-          },
-        }),
-      );
-      if (!rawOpts.quiet) {
-        console.log(`  ✓ Connected to relay "${opts.relay}" (fleet: ${opts.fleet}, node: ${opts.name})`);
+        });
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            name: opts.name,
+            e2eeSuite: E2EE_SUITE,
+            e2eePub: ephKeyPair.pubB64,
+            e2eeAuth,
+            e2eeMeta: cachedE2eeMeta,
+            capabilities: {
+              engine: '@deepseek-ai/dsh',
+              p2pDirectProbe: directCandidates.length > 0,
+              relayHttpStream: true,
+              relayWebSocket: true,
+              e2ee: E2EE_SUITE,
+            },
+          }),
+        );
+      } else {
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            name: opts.name,
+            telemetry,
+            directCandidates,
+            capabilities: {
+              engine: '@deepseek-ai/dsh',
+              p2pDirectProbe: directCandidates.length > 0,
+              relayHttpStream: true,
+              relayWebSocket: true,
+            },
+          }),
+        );
       }
-    });
+      if (!rawOpts.quiet) {
+        console.log(
+          `  ✓ Connected to relay "${opts.relay}" (fleet: ${opts.fleet}, node: ${assignedNodeId}${e2eeSecret ? `, E2EE: ${E2EE_SUITE}` : ''})`,
+        );
+      }
+    };
+
+    const getOrEstablishHubSession = async (fromHubId, hubPub, hubAuth) => {
+      if (!e2eeSecret || !ephKeyPair) throw new Error('Daemon E2EE not initialized');
+      const existing = hubE2eeSessions.get(fromHubId);
+      if (existing && (!hubPub || existing.session.hubPubB64 === hubPub)) {
+        return existing;
+      }
+      if (!hubPub || !hubAuth) {
+        throw new Error(`Missing hub E2EE key handshake for ${fromHubId}`);
+      }
+      const valid = await verifyEphemeralPub(
+        e2eeSecret,
+        'hub',
+        { fleet: opts.fleet, peerId: fromHubId, pubB64: hubPub },
+        hubAuth,
+      );
+      if (!valid) {
+        throw new Error(`E2EE hub key authentication failed for ${fromHubId}`);
+      }
+      const session = await deriveE2EESession({
+        secret: e2eeSecret,
+        myPrivateKey: ephKeyPair.privateKey,
+        peerPubB64: hubPub,
+        hubPubB64: hubPub,
+        daemonPubB64: ephKeyPair.pubB64,
+        fleet: opts.fleet,
+        hubId: fromHubId,
+        nodeId: assignedNodeId,
+      });
+      const entry = { session, transport: createEncryptedTransport(fromHubId, session) };
+      hubE2eeSessions.set(fromHubId, entry);
+      return entry;
+    };
+
+    // Per-hub inbound processing chains to preserve strict E2EE sequence ordering
+    const hubRecvChains = new Map();
 
     ws.on('message', (raw) => {
       let msg;
@@ -508,25 +635,114 @@ export async function startRemoteDaemon(rawOpts = {}) {
       } catch {
         return;
       }
+
+      if (msg.type === 'auth_challenge' && msg.nonce) {
+        void computeAuthProof(opts.token, {
+          nonce: msg.nonce,
+          role: 'daemon',
+          fleet: opts.fleet,
+          name: opts.name,
+        }).then((proof) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'auth_response', proof }));
+          }
+        });
+        return;
+      }
+
+      if (msg.type === 'welcome') {
+        if (msg.nodeId) assignedNodeId = msg.nodeId;
+        void announceHello();
+        return;
+      }
+
+      if (msg.type === 'hub_closed' && msg.hubId) {
+        hubE2eeSessions.delete(msg.hubId);
+        hubRecvChains.delete(msg.hubId);
+        wsManager.closeForHub(msg.hubId);
+        return;
+      }
+
       if (msg.type === 'ping') {
-        ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), telemetry, directCandidates }));
-      } else if (msg.type === 'relay_req') {
+        if (e2eeSecret && cachedE2eeMeta) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), e2eeMeta: cachedE2eeMeta }));
+        } else {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now(), telemetry, directCandidates }));
+        }
+        return;
+      }
+
+      if (msg.type === 'e2ee' && msg.fromHubId) {
+        const fromHubId = msg.fromHubId;
+        const prev = hubRecvChains.get(fromHubId) || Promise.resolve();
+        const next = prev
+          .then(async () => {
+            const { session, transport } = await getOrEstablishHubSession(
+              fromHubId,
+              msg.hubPub,
+              msg.hubAuth,
+            );
+            const inner = await decryptEnvelope(session, 'h2d', msg);
+            if (inner.type === 'relay_req') {
+              void handleTunneledHttpRequest(transport, dsh, { ...inner, fromHubId });
+            } else {
+              wsManager.handleMessage(transport, { ...inner, fromHubId });
+            }
+          })
+          .catch(() => {
+            // Drop invalid/unauthenticated/replayed E2EE frames silently
+          });
+        hubRecvChains.set(fromHubId, next);
+        return;
+      }
+
+      if (msg.type === 'p2p_signal' && msg.fromHubId) {
+        if (!e2eeSecret) {
+          ws.send(
+            JSON.stringify({
+              type: 'p2p_signal',
+              toHubId: msg.fromHubId,
+              signal: { type: 'candidates', directCandidates },
+            }),
+          );
+        }
+        return;
+      }
+
+      // Reject unencrypted relay traffic whenever E2EE is active (prevents downgrade attacks)
+      if (e2eeSecret && !opts.allowPlaintextRelay) {
+        if (msg.type === 'relay_req' && msg.fromHubId && msg.reqId) {
+          ws.send(
+            JSON.stringify({
+              type: 'res_error',
+              toHubId: msg.fromHubId,
+              reqId: msg.reqId,
+              error: 'E2EE required by daemon; please upgrade client',
+            }),
+          );
+        } else if (msg.type === 'ws_open' && msg.fromHubId && msg.wsId) {
+          ws.send(
+            JSON.stringify({
+              type: 'ws_error',
+              toHubId: msg.fromHubId,
+              wsId: msg.wsId,
+              error: 'E2EE required by daemon; please upgrade client',
+            }),
+          );
+        }
+        return;
+      }
+
+      if (msg.type === 'relay_req') {
         void handleTunneledHttpRequest(ws, dsh, msg);
-      } else if (msg.type === 'p2p_signal' && msg.fromHubId) {
-        // Respond with latest direct candidates for P2P upgrade probing
-        ws.send(
-          JSON.stringify({
-            type: 'p2p_signal',
-            toHubId: msg.fromHubId,
-            signal: { type: 'candidates', directCandidates },
-          }),
-        );
       } else {
         wsManager.handleMessage(ws, msg);
       }
     });
 
     ws.on('close', () => {
+      hubE2eeSessions.clear();
+      hubRecvChains.clear();
       wsManager.closeAll();
       if (!stopped) {
         relayReconnectTimer = setTimeout(connectRelay, 3000);
@@ -548,7 +764,7 @@ export async function startRemoteDaemon(rawOpts = {}) {
     console.log(`  ➜ Host:      ${telemetry.hostname} (${telemetry.platform}/${telemetry.arch}, ${telemetry.cpus} vCPU, ${telemetry.totalMemGB}GB)`);
     console.log(`  ➜ Workspace: ${telemetry.workspace}`);
     console.log(`  ➜ Engine:    ${dsh.origin} (@deepseek-ai/dsh)`);
-    if (opts.relay) console.log(`  ➜ Relay:     ${opts.relay} (fleet: ${opts.fleet}, outbound WSS)`);
+    if (opts.relay) console.log(`  ➜ Relay:     ${opts.relay} (fleet: ${opts.fleet}, outbound WSS${e2eeSecret ? `, E2EE: ${E2EE_SUITE}` : ''})`);
     if (opts.hub) console.log(`  ➜ Tunnel:    ${opts.hub} (outbound reverse tunnel)`);
     if (directUrl) console.log(`  ➜ Direct:    ${directUrl}  (secret: ${opts.secret})`);
     console.log('');

@@ -19,6 +19,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
+import {
+  E2EE_SUITE,
+  computeAuthProof,
+  decryptEnvelope,
+  decryptMetadata,
+  deriveE2EESession,
+  encryptEnvelope,
+  generateEphemeralKeyPair,
+  signEphemeralPub,
+  verifyEphemeralPub,
+} from './e2ee.mjs';
 import { connectWebSocket } from './ws-connect.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -49,6 +60,7 @@ export async function startMissionControlHub(opts = {}) {
     url: opts.relay || process.env.AGY_RELAY_URL || '',
     fleet: opts.fleet || process.env.AGY_FLEET || 'default',
     token: opts.relayToken || opts.token || process.env.AGY_RELAY_TOKEN || '',
+    e2eeKey: opts.e2eeKey || process.env.AGY_E2EE_KEY || '',
   };
   if (!relayCfg.url && fs.existsSync(relayFile)) {
     try {
@@ -58,6 +70,7 @@ export async function startMissionControlHub(opts = {}) {
           url: String(savedRelay.url),
           fleet: String(savedRelay.fleet || 'default'),
           token: String(savedRelay.token || ''),
+          e2eeKey: String(savedRelay.e2eeKey || ''),
         };
       }
     } catch {
@@ -171,12 +184,15 @@ export async function startMissionControlHub(opts = {}) {
       fleet: relayCfg.fleet || 'default',
       connected: relayState.connected,
       hubId: relayState.hubId || null,
+      e2ee: Boolean(relayCfg.e2eeKey || relayCfg.token),
+      e2eeSuite: E2EE_SUITE,
     },
     nodes: [...nodes.values()].map((n) => ({
       id: n.id,
       name: n.name,
       kind: n.kind,
       transport: n.transport || n.kind,
+      e2ee: Boolean(n.e2eeVerified),
       online: n.online,
       url: n.url || undefined,
       telemetry: n.telemetry || {},
@@ -208,7 +224,90 @@ export async function startMissionControlHub(opts = {}) {
     reconnectTimer: null,
     inflight: new Map(), // reqId -> ServerResponse
     wsClients: new Map(), // wsId -> browser WebSocket
+    ephKeyPair: null,
+    hubAuth: '',
+    e2eeReady: Promise.resolve(),
+    e2eeSessions: new Map(), // nodeId -> Promise<E2EESession>
   };
+
+  const getRelayE2eeSecret = () => relayCfg.e2eeKey || relayCfg.token || '';
+
+  function getOrCreateNodeE2eeSession(nodeId) {
+    const node = nodes.get(nodeId);
+    const secret = getRelayE2eeSecret();
+    if (!node || !node.e2eePub || !secret) return null;
+
+    const existing = relayState.e2eeSessions.get(nodeId);
+    if (existing && existing.daemonPubB64 === node.e2eePub) {
+      return existing.promise;
+    }
+
+    const promise = (async () => {
+      await relayState.e2eeReady;
+      if (!relayState.ephKeyPair || !relayState.hubId) {
+        throw new Error('Hub E2EE keypair not ready');
+      }
+      const ok = await verifyEphemeralPub(
+        secret,
+        'daemon',
+        { fleet: relayCfg.fleet || 'default', peerId: nodeId, pubB64: node.e2eePub },
+        node.e2eeAuth,
+      );
+      if (!ok) {
+        throw new Error(`E2EE daemon key authentication failed for "${nodeId}"`);
+      }
+      return deriveE2EESession({
+        secret,
+        myPrivateKey: relayState.ephKeyPair.privateKey,
+        peerPubB64: node.e2eePub,
+        hubPubB64: relayState.ephKeyPair.pubB64,
+        daemonPubB64: node.e2eePub,
+        fleet: relayCfg.fleet || 'default',
+        hubId: relayState.hubId,
+        nodeId,
+      });
+    })();
+
+    relayState.e2eeSessions.set(nodeId, { daemonPubB64: node.e2eePub, promise });
+    return promise;
+  }
+
+  function sendRelayToNode(nodeId, innerObj) {
+    if (!relayState.ws || relayState.ws.readyState !== 1) {
+      return Promise.reject(new Error('Central Relay is offline'));
+    }
+    const ws = relayState.ws;
+    const node = nodes.get(nodeId);
+    const sessionPromise = getOrCreateNodeE2eeSession(nodeId);
+    if (sessionPromise) {
+      return sessionPromise.then((session) => {
+        const next = session.sendChain.then(async () => {
+          if (relayState.ws !== ws || ws.readyState !== 1) return;
+          const env = await encryptEnvelope(session, 'h2d', innerObj);
+          const outer = {
+            type: 'e2ee',
+            targetNodeId: nodeId,
+            ...env,
+          };
+          if (!session.announcedPub) {
+            outer.hubPub = relayState.ephKeyPair.pubB64;
+            outer.hubAuth = relayState.hubAuth;
+            session.announcedPub = true;
+          }
+          ws.send(JSON.stringify(outer));
+        });
+        session.sendChain = next.catch(() => {});
+        return next;
+      });
+    }
+
+    if (relayCfg.e2eeKey && !node?.e2eePub) {
+      return Promise.reject(new Error(`Node "${nodeId}" does not support E2EE`));
+    }
+
+    ws.send(JSON.stringify({ ...innerObj, targetNodeId: nodeId }));
+    return Promise.resolve();
+  }
 
   async function probeP2PDirect(node) {
     if (!Array.isArray(node.directCandidates) || node.directCandidates.length === 0) return;
@@ -233,21 +332,63 @@ export async function startMissionControlHub(opts = {}) {
     if (node.kind === 'relay') node.transport = 'relay';
   }
 
-  function syncRelayDaemons(daemons) {
+  async function syncRelayDaemons(daemons) {
     const seenIds = new Set();
+    const secret = getRelayE2eeSecret();
+    const fleetName = relayCfg.fleet || 'default';
+
     for (const d of daemons || []) {
       const id = safeNodeId(d.id || d.name);
       if (id === 'local') continue;
       seenIds.add(id);
       const prev = nodes.get(id);
+
+      let decryptedMeta = null;
+      if (d.e2eeMeta && secret) {
+        try {
+          decryptedMeta = await decryptMetadata(secret, fleetName, id, d.e2eeMeta);
+        } catch {
+          decryptedMeta = null;
+        }
+      }
+
+      let e2eeVerified = false;
+      if (d.e2eePub && d.e2eeAuth && secret) {
+        try {
+          e2eeVerified = await verifyEphemeralPub(
+            secret,
+            'daemon',
+            { fleet: fleetName, peerId: id, pubB64: d.e2eePub },
+            d.e2eeAuth,
+          );
+        } catch {
+          e2eeVerified = false;
+        }
+      }
+
+      // If daemon rotated its ephemeral key (reconnected), drop stale E2EE session
+      const cached = relayState.e2eeSessions.get(id);
+      if (cached && cached.daemonPubB64 !== d.e2eePub) {
+        relayState.e2eeSessions.delete(id);
+      }
+
+      const telemetry = decryptedMeta?.telemetry || d.telemetry || prev?.telemetry || {};
+      const directCandidates = Array.isArray(decryptedMeta?.directCandidates)
+        ? decryptedMeta.directCandidates
+        : d.directCandidates || [];
+
       const node = {
         id,
         name: d.name || id,
         kind: 'relay',
         transport: prev?.p2pDirect ? 'p2p-direct' : 'relay',
         online: true,
-        telemetry: d.telemetry || prev?.telemetry || {},
-        directCandidates: d.directCandidates || [],
+        telemetry,
+        directCandidates,
+        e2eePub: d.e2eePub || '',
+        e2eeAuth: d.e2eeAuth || '',
+        e2eeSuite: d.e2eeSuite || '',
+        e2eeVerified,
         p2pDirect: prev?.p2pDirect || null,
         observedIp: d.observedIp || null,
         lastSeenAt: d.lastSeenAt || new Date().toISOString(),
@@ -264,6 +405,7 @@ export async function startMissionControlHub(opts = {}) {
         node.online = false;
         node.p2pDirect = null;
         node.transport = 'relay';
+        relayState.e2eeSessions.delete(id);
         writeNodeCache(node);
       }
     }
@@ -284,6 +426,9 @@ export async function startMissionControlHub(opts = {}) {
     }
     relayState.connected = false;
     relayState.hubId = null;
+    relayState.ephKeyPair = null;
+    relayState.hubAuth = '';
+    relayState.e2eeSessions.clear();
     for (const res of relayState.inflight.values()) {
       try {
         res.end();
@@ -302,15 +447,18 @@ export async function startMissionControlHub(opts = {}) {
     if (!relayCfg.url || relayState.stopped) return;
     disconnectRelay();
 
+    const hubName = os.hostname();
+    const fleetName = relayCfg.fleet || 'default';
     let wsUrl;
     try {
       const parsed = new URL(relayCfg.url);
       const wsProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:';
+      // Challenge-response auth: never place plaintext token in the URL
       wsUrl =
         `${wsProto}//${parsed.host}/ws/relay` +
-        `?role=hub&fleet=${encodeURIComponent(relayCfg.fleet || 'default')}` +
-        `&name=${encodeURIComponent(os.hostname())}` +
-        `&token=${encodeURIComponent(relayCfg.token || '')}`;
+        `?role=hub&fleet=${encodeURIComponent(fleetName)}` +
+        `&name=${encodeURIComponent(hubName)}` +
+        `&auth=challenge`;
     } catch {
       return;
     }
@@ -318,32 +466,7 @@ export async function startMissionControlHub(opts = {}) {
     const ws = connectWebSocket(wsUrl);
     relayState.ws = ws;
 
-    ws.on('open', () => {
-      relayState.connected = true;
-      broadcastFleet();
-      if (!opts.quiet) {
-        console.log(`  ✓ Connected to Central Relay "${relayCfg.url}" (fleet: ${relayCfg.fleet})`);
-      }
-    });
-
-    ws.on('message', (raw) => {
-      let msg;
-      try {
-        msg = JSON.parse(raw.toString('utf8'));
-      } catch {
-        return;
-      }
-
-      if (msg.type === 'welcome') {
-        relayState.hubId = msg.hubId || null;
-        syncRelayDaemons(msg.daemons || []);
-        return;
-      }
-      if (msg.type === 'fleet_peers') {
-        syncRelayDaemons(msg.daemons || []);
-        return;
-      }
-
+    const handleRelayInnerMessage = (msg) => {
       // Multiplexed WebSocket responses from Daemon via Relay -> Browser
       if (msg.wsId && (msg.type === 'ws_msg' || msg.type === 'ws_close' || msg.type === 'ws_error' || msg.type === 'ws_opened')) {
         const clientWs = relayState.wsClients.get(msg.wsId);
@@ -380,12 +503,87 @@ export async function startMissionControlHub(opts = {}) {
         }
         relayState.inflight.delete(msg.reqId);
       }
+    };
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'auth_challenge' && msg.nonce) {
+        void computeAuthProof(relayCfg.token || '', {
+          nonce: msg.nonce,
+          role: 'hub',
+          fleet: fleetName,
+          name: hubName,
+        }).then((proof) => {
+          if (relayState.ws === ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'auth_response', proof }));
+          }
+        });
+        return;
+      }
+
+      if (msg.type === 'welcome') {
+        relayState.connected = true;
+        relayState.hubId = msg.hubId || null;
+        const secret = getRelayE2eeSecret();
+        relayState.e2eeReady = (async () => {
+          if (secret && relayState.hubId) {
+            const pair = await generateEphemeralKeyPair();
+            const auth = await signEphemeralPub(secret, 'hub', {
+              fleet: fleetName,
+              peerId: relayState.hubId,
+              pubB64: pair.pubB64,
+            });
+            if (relayState.ws === ws) {
+              relayState.ephKeyPair = pair;
+              relayState.hubAuth = auth;
+            }
+          }
+        })();
+        if (!opts.quiet) {
+          console.log(
+            `  ✓ Connected to Central Relay "${relayCfg.url}" (fleet: ${fleetName}${secret ? `, E2EE: ${E2EE_SUITE}` : ''})`,
+          );
+        }
+        void syncRelayDaemons(msg.daemons || []);
+        return;
+      }
+      if (msg.type === 'fleet_peers') {
+        void syncRelayDaemons(msg.daemons || []);
+        return;
+      }
+
+      if (msg.type === 'e2ee' && msg.fromNodeId) {
+        const sessionPromise = getOrCreateNodeE2eeSession(msg.fromNodeId);
+        if (!sessionPromise) return;
+        void sessionPromise
+          .then((session) => {
+            session.recvChain = session.recvChain
+              .then(async () => {
+                const inner = await decryptEnvelope(session, 'd2h', msg);
+                handleRelayInnerMessage(inner);
+              })
+              .catch(() => {});
+          })
+          .catch(() => {});
+        return;
+      }
+
+      handleRelayInnerMessage(msg);
     });
 
     ws.on('close', () => {
       if (relayState.ws !== ws) return;
       relayState.connected = false;
       relayState.hubId = null;
+      relayState.ephKeyPair = null;
+      relayState.hubAuth = '';
+      relayState.e2eeSessions.clear();
       for (const res of relayState.inflight.values()) {
         try {
           res.end();
@@ -435,17 +633,22 @@ export async function startMissionControlHub(opts = {}) {
       relayState.inflight.delete(reqId);
     });
 
-    relayState.ws.send(
-      JSON.stringify({
+    try {
+      await sendRelayToNode(nodeId, {
         type: 'relay_req',
-        targetNodeId: nodeId,
         reqId,
         method: req.method,
         path: strippedPath,
         headers: req.headers,
         bodyBase64,
-      }),
-    );
+      });
+    } catch (err) {
+      relayState.inflight.delete(reqId);
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    }
   }
 
   async function proxyHttpToUpstream(req, res, targetBase, extraHeaders, strippedPath) {
@@ -580,6 +783,7 @@ export async function startMissionControlHub(opts = {}) {
         url: String(body.url || '').trim().replace(/\/$/, ''),
         fleet: String(body.fleet || 'default').trim() || 'default',
         token: String(body.token || '').trim(),
+        e2eeKey: String(body.e2eeKey || '').trim(),
       };
       if (relayCfg.url) {
         fs.writeFileSync(relayFile, JSON.stringify(relayCfg, null, 2), { encoding: 'utf8', mode: 0o600 });
@@ -965,38 +1169,34 @@ export async function startMissionControlHub(opts = {}) {
           }
           const wsId = `ws_${crypto.randomBytes(6).toString('hex')}`;
           relayState.wsClients.set(wsId, clientWs);
-          relayState.ws.send(
-            JSON.stringify({
-              type: 'ws_open',
-              targetNodeId: nodeId,
-              wsId,
-              path: strippedPath,
-            }),
-          );
+          void sendRelayToNode(nodeId, {
+            type: 'ws_open',
+            wsId,
+            path: strippedPath,
+          }).catch(() => {
+            relayState.wsClients.delete(wsId);
+            try {
+              clientWs.close(1011, 'Relay E2EE handshake failed');
+            } catch {}
+          });
 
           clientWs.on('message', (data, isBinary) => {
             if (!relayState.ws || relayState.ws.readyState !== 1) return;
             const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-            relayState.ws.send(
-              JSON.stringify({
-                type: 'ws_msg',
-                targetNodeId: nodeId,
-                wsId,
-                isBinary: Boolean(isBinary),
-                dataBase64: buf.toString('base64'),
-              }),
-            );
+            void sendRelayToNode(nodeId, {
+              type: 'ws_msg',
+              wsId,
+              isBinary: Boolean(isBinary),
+              dataBase64: buf.toString('base64'),
+            }).catch(() => {});
           });
           clientWs.on('close', () => {
             relayState.wsClients.delete(wsId);
             if (relayState.ws && relayState.ws.readyState === 1) {
-              relayState.ws.send(
-                JSON.stringify({
-                  type: 'ws_close',
-                  targetNodeId: nodeId,
-                  wsId,
-                }),
-              );
+              void sendRelayToNode(nodeId, {
+                type: 'ws_close',
+                wsId,
+              }).catch(() => {});
             }
           });
         }

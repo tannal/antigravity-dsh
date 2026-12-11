@@ -14,7 +14,7 @@
     body.dsh-open #status,body.dsh-open #devices{display:none}
     #status{color:#fbbf24}
     #hint{color:#9ca3af;font-size:13px;padding:0 16px;margin:0}
-    #warning{color:#f87171;font-size:13px;padding:0 16px;margin:0 0 6px}
+    #warning{color:#34d399;font-size:13px;padding:0 16px;margin:0 0 6px}
   </style>
 </head>
 <body>
@@ -23,11 +23,12 @@
     <button id="settings" type="button">连接设置</button>
     <button id="forget" type="button">清除</button>
   </header>
-  <p id="warning" hidden>未加密连接（ws/http）：Token 与对话内容可能被网络上的其他人读取。</p>
+  <p id="warning" hidden>🔒 端到端加密（E2EE · ECDH P-256 + AES-256-GCM）与挑战-响应鉴权已启用。</p>
   <form id="connection">
-    <label>Relay 地址<input id="server" placeholder="wss://服务器:8787" required autocomplete="off"></label>
+    <label>Relay 地址<input id="server" placeholder="ws://服务器:8788 或 wss://域名" required autocomplete="off"></label>
     <label>Fleet<input id="fleet" value="default" required autocomplete="off"></label>
     <label>Relay Token<input id="token" type="password" required autocomplete="off"></label>
+    <label>E2EE 独立密钥（可选，默认复用 Token）<input id="e2eeKey" type="password" placeholder="留空默认复用 Token；单独设置可使云中继也无法解密" autocomplete="off"></label>
     <button type="submit">连接</button>
     <p id="hint">连接信息保存在本机应用私有目录，下次启动自动填入。</p>
   </form>

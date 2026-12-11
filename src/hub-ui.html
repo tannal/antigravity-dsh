@@ -300,9 +300,11 @@
         <input class="input" id="relayUrl" placeholder="Relay URL (e.g. wss://relay.example.com:8787)" />
         <input class="input" id="relayFleet" placeholder="Fleet namespace (default)" />
         <input class="input" id="relayToken" placeholder="Fleet token" />
-        <div style="display:flex;gap:8px;margin-top:8px;">
+        <input class="input" id="relayE2eeKey" type="password" placeholder="Optional E2EE passphrase (defaults to Fleet token; set separately to blind the Relay server)" />
+        <div style="display:flex;gap:8px;margin-top:8px;align-items:center;">
           <button class="btn primary" onclick="saveRelayConfig()">Connect Relay</button>
           <button class="btn" onclick="clearRelayConfig()">Disconnect</button>
+          <span class="pill" id="relayModalStatus" style="display:none;"></span>
         </div>
         <pre class="cmd" id="relayDaemonCmd" style="display:none;margin-top:8px;"></pre>
       </div>
@@ -402,10 +404,11 @@
     const url = document.getElementById('relayUrl').value.trim();
     const fleetName = document.getElementById('relayFleet').value.trim() || 'default';
     const token = document.getElementById('relayToken').value.trim();
+    const e2eeKey = document.getElementById('relayE2eeKey').value.trim();
     await fetch('/api/hub/relay', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, fleet: fleetName, token }),
+      body: JSON.stringify({ url, fleet: fleetName, token, e2eeKey }),
     });
   }
 
@@ -413,7 +416,7 @@
     await fetch('/api/hub/relay', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: '', fleet: 'default', token: '' }),
+      body: JSON.stringify({ url: '', fleet: 'default', token: '', e2eeKey: '' }),
     });
   }
 
@@ -449,11 +452,18 @@
     if (fleet.relay?.url && !relayUrlInput.value) relayUrlInput.value = fleet.relay.url;
     if (fleet.relay?.fleet && !relayFleetInput.value) relayFleetInput.value = fleet.relay.fleet;
     const relayCmdEl = document.getElementById('relayDaemonCmd');
+    const relayStatusEl = document.getElementById('relayModalStatus');
     if (fleet.relay?.url) {
       relayCmdEl.style.display = 'block';
       relayCmdEl.textContent = `bun run daemon -- --name a17 --relay ${fleet.relay.url} --fleet ${fleet.relay.fleet || 'default'} --token <your-token>`;
+      relayStatusEl.style.display = 'inline-flex';
+      relayStatusEl.className = `pill ${fleet.relay.connected ? 'green' : 'red'}`;
+      relayStatusEl.textContent = fleet.relay.connected
+        ? `● Connected (${fleet.relay.fleet || 'default'}${fleet.relay.e2ee ? ' · 🔒 E2EE' : ''})`
+        : '○ Connecting...';
     } else {
       relayCmdEl.style.display = 'none';
+      relayStatusEl.style.display = 'none';
     }
     const cmd = `git clone https://github.com/tannal/antigravity-dsh.git && cd antigravity-dsh && bun install && DEEPSEEK_API_KEY=sk-... bun run daemon -- --name remote-1 --hub ${fleet.hub.url} --secret ${fleet.hub.secret}`;
     document.getElementById('tunnelCmd').textContent = cmd;
@@ -495,7 +505,9 @@
     if (fleet.relay?.url) {
       relayBadge.style.display = 'inline-flex';
       relayBadge.className = `pill ${fleet.relay.connected ? 'green' : 'red'}`;
-      relayBadge.textContent = fleet.relay.connected ? `Relay · ${fleet.relay.fleet}` : 'Relay · reconnecting';
+      relayBadge.textContent = fleet.relay.connected
+        ? `Relay · ${fleet.relay.fleet}${fleet.relay.e2ee ? ' · 🔒 E2EE' : ''}`
+        : 'Relay · reconnecting';
     } else {
       relayBadge.style.display = 'none';
     }
