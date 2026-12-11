@@ -1,5 +1,6 @@
 node_modules/
 package-lock.json
+!mobile/package-lock.json
 .DS_Store
 *.log
 .env
@@ -9,3 +10,6 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+
+mobile/**/target/
+mobile/src-tauri/gen/

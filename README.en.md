@@ -2,6 +2,6 @@
 
 [中文](README.md)
 
-Deploy the server and start a daemon on each controlled machine. Install the [Android app](https://github.com/tannal/antigravity-dsh/releases), enter the Hub HTTP or HTTPS URL, and configure the API key in **Settings → Models**.
+Deploy the Node Relay and start a daemon on each controlled machine. Install the [Android app](https://github.com/tannal/antigravity-dsh/releases), enter the Relay URL, fleet and token, then configure your model API key in DSH.
 
-HTTP is unencrypted; use a protected VPN or authenticated HTTPS reverse proxy. The preview does not provide a server deployment or authentication setup wizard.
+The app is a preview. WS is unencrypted; use a protected VPN or WSS.
