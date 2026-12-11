@@ -85,6 +85,33 @@ bun run headless "Run tests and summarize failures"
 bun test           # End-to-end test (Hub + Remote Daemon over Reverse Tunnel)
 ```
 
+## Android client (early preview)
+
+The Android app wraps the existing Mission Control UI. It connects to the Hub
+through ADB port forwarding, keeping the Hub bound to the host's loopback
+interface. Start the Hub on port 3000 (the current DSH dependency requires a
+recent Node.js; Node 26 works), then run:
+
+```bash
+cd android
+./gradlew assembleDebug
+adb -s <device-serial> reverse tcp:3000 tcp:3000
+adb -s <device-serial> install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s <device-serial> shell am start -n com.antigravity.dsh/.MainActivity
+```
+
+Run `adb devices` to find the emulator or USB-connected device serial. Repeat
+the `adb reverse` command after reconnecting a device. If the Hub is down,
+the app displays a retry screen. This preview requires ADB and does not yet
+provide remote server configuration or native file uploads.
+
+Android preview versions use tags such as `android-v0.1.0`, separate from the
+server package version. Update `versionName` and increment `versionCode` in
+`android/app/build.gradle` before tagging. CI checks the tag, builds a debug
+APK and publishes it with SHA-256 checksums as a GitHub pre-release. The CI
+debug signing key is not stable; installing a newer build may require removing
+the previous app and its data. Production signing is not configured.
+
 ## License
 
 MIT
