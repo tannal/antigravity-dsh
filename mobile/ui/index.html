@@ -1,1 +1,42 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity DSH</title><style>body{margin:0;font:16px system-ui;background:#111827;color:#eee;min-height:100dvh}header,form{padding:8px 12px}header{padding-top:max(12px,env(safe-area-inset-top))}input,button,select{font:inherit;padding:9px;margin:4px}input{width:90%}iframe{width:100%;height:calc(100dvh - 130px);background:white;border:0}body.dsh-open #status,body.dsh-open #devices{display:none}#status{color:#fbbf24}</style></head><body><header><b>Antigravity DSH</b> <button id="settings">连接设置</button></header><form id="connection"><label>Relay 地址<input id="server" placeholder="ws://服务器:8787" required></label><label>Fleet<input id="fleet" value="default" required></label><label>Relay Token<input id="token" type="password" required></label><button>连接</button></form><p id="status">请输入 Relay 地址</p><div id="devices"><select id="nodes" aria-label="设备"></select><button id="open">打开 DSH</button></div><iframe id="dsh" title="DSH" hidden></iframe><script type="module" src="./app.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Antigravity DSH</title>
+  <style>
+    body{margin:0;font:16px system-ui;background:#111827;color:#eee;min-height:100dvh}
+    header,form{padding:8px 12px}
+    header{padding-top:max(12px,env(safe-area-inset-top));display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+    input,button,select{font:inherit;padding:9px;margin:4px}
+    input{width:90%}
+    iframe{width:100%;height:calc(100dvh - 130px);background:white;border:0}
+    body.dsh-open #status,body.dsh-open #devices{display:none}
+    #status{color:#fbbf24}
+    #hint{color:#9ca3af;font-size:13px;padding:0 16px;margin:0}
+    #warning{color:#f87171;font-size:13px;padding:0 16px;margin:0 0 6px}
+  </style>
+</head>
+<body>
+  <header>
+    <b>Antigravity DSH</b>
+    <button id="settings" type="button">连接设置</button>
+    <button id="forget" type="button">清除</button>
+  </header>
+  <p id="warning" hidden>未加密连接（ws/http）：Token 与对话内容可能被网络上的其他人读取。</p>
+  <form id="connection">
+    <label>Relay 地址<input id="server" placeholder="wss://服务器:8787" required autocomplete="off"></label>
+    <label>Fleet<input id="fleet" value="default" required autocomplete="off"></label>
+    <label>Relay Token<input id="token" type="password" required autocomplete="off"></label>
+    <button type="submit">连接</button>
+    <p id="hint">连接信息保存在本机应用私有目录，下次启动自动填入。</p>
+  </form>
+  <p id="status" aria-live="polite">请输入 Relay 地址</p>
+  <div id="devices">
+    <select id="nodes" aria-label="设备"></select>
+    <button id="open" type="button">打开 DSH</button>
+  </div>
+  <iframe id="dsh" title="DSH" hidden></iframe>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
