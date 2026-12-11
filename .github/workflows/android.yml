@@ -63,4 +63,4 @@ jobs:
         run: |
           gh release create "$TAG" dist/* --verify-tag --prerelease \
             --title "Android ${TAG#android-v} preview" \
-            --notes 'Early Android preview. This APK is signed with the CI-generated debug key; signatures can change between builds, so upgrading may require uninstalling the previous build. Connect the local Hub with adb reverse as described in the README.'
+            --notes 'Early Android preview. This APK is signed with a CI-generated debug key; upgrading may require uninstalling the previous build. Configure your Hub address in the app. HTTP is unencrypted; use a protected VPN or an authenticated HTTPS proxy.'

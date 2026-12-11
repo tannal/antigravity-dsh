@@ -81,21 +81,27 @@ public class MainActivity extends Activity {
         input.setHint("https://example.com");
         input.setText(hub);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("服务器地址 / Server URL")
-            .setMessage("输入 HTTPS Hub 地址。连接后在 Settings → Models 配置 API Key。\nEnter your HTTPS Hub URL. Configure the API key in Settings → Models after connecting.")
+            .setMessage("输入 HTTP 或 HTTPS Hub 地址。连接后在 Settings → Models 配置 API Key。\nEnter your HTTP or HTTPS Hub URL. Configure the API key in Settings → Models after connecting.")
             .setView(input).setNegativeButton("取消 / Cancel", null).setPositiveButton("连接 / Connect", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String value = input.getText().toString().trim();
             Uri uri = Uri.parse(value);
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-            boolean local = "http".equals(scheme) && "localhost".equalsIgnoreCase(uri.getHost());
-            if ((!"https".equals(scheme) && !local) || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null || (uri.getPath() != null && !uri.getPath().isEmpty() && !"/".equals(uri.getPath())) || uri.getPort() > 65535) {
-                input.setError("请输入 HTTPS 根地址 / Enter an HTTPS origin");
+            if ((!"https".equals(scheme) && !"http".equals(scheme)) || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null || (uri.getPath() != null && !uri.getPath().isEmpty() && !"/".equals(uri.getPath())) || uri.getPort() > 65535) {
+                input.setError("请输入 HTTP 或 HTTPS 根地址 / Enter an HTTP or HTTPS origin");
                 return;
             }
-            hub = value.endsWith("/") ? value : value + "/";
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("hub", hub).apply();
-            dialog.dismiss();
-            loadHub();
+            Runnable connect = () -> {
+                hub = value.endsWith("/") ? value : value + "/";
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("hub", hub).apply();
+                dialog.dismiss();
+                loadHub();
+            };
+            if ("http".equals(scheme) && !"localhost".equalsIgnoreCase(uri.getHost())) {
+                new AlertDialog.Builder(this).setTitle("HTTP 未加密 / Unencrypted HTTP")
+                    .setMessage("服务器地址、API Key 和操作内容可能被网络上的其他人读取或篡改。建议使用受保护的 VPN 或 HTTPS。\nTraffic, including API keys, can be read or modified. Use a protected VPN or HTTPS.")
+                    .setNegativeButton("取消 / Cancel", null).setPositiveButton("仍然连接 / Connect", (d, which) -> connect.run()).show();
+            } else connect.run();
         }));
         dialog.show();
     }
