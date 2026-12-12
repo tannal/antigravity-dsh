@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "antigravity-dsh-mobile"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "tauri",
  "tauri-build",

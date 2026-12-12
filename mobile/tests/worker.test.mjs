@@ -52,7 +52,7 @@ test('worker serves matching hashed assets locally and falls back for other vers
   assert.equal(await request('assets/index-Abcd1234.js'), 'local');
   assert.equal(forwarded, 0);
   assert.deepEqual(fetched, ['/bundled-dsh/manifest.json', '/bundled-dsh/assets/index-Abcd1234.js']);
-  assert.equal(await request('assets/index-Different.js'), 'remote');
+  assert.equal(await request('assets/index-Other999.js'), 'remote');
   assert.equal(await request('api/workspaceFiles/read'), 'remote');
   assert.equal(forwarded, 2);
 });
