@@ -1,8 +1,10 @@
 {
   "name": "antigravity-dsh-mobile",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "scripts": {
+    "pretauri": "node ./scripts/prepare-dsh.mjs",
+    "prepare:dsh": "node ./scripts/prepare-dsh.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {

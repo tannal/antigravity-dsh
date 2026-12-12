@@ -1,11 +1,34 @@
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 const shim = `<script>(()=>{const NativeWebSocket=window.WebSocket;class RelayWebSocket extends EventTarget{constructor(url,protocols){super();this.url=String(url);this.readyState=0;this.binaryType='blob';this.bufferedAmount=0;this.extensions='';this.protocol='';const ch=parent.openDshSocket(this.url,protocols);this.channel=ch;for(const type of ['open','message','close','error'])ch.addEventListener(type,e=>{if(type==='open')this.readyState=1;if(type==='close'||type==='error')this.readyState=3;const ev=type==='message'?new MessageEvent('message',{data:e.data}):new Event(type);this.dispatchEvent(ev);if(typeof this['on'+type]==='function')this['on'+type](ev)})}send(data){this.channel.send(data)}close(){this.channel.close();this.readyState=3}};Object.assign(RelayWebSocket,{CONNECTING:0,OPEN:1,CLOSING:2,CLOSED:3});window.WebSocket=RelayWebSocket})()<\/script>`;
+let bundledAssets;
+async function findBundledAsset(path) {
+  // Match only content-hashed files: an older/newer daemon can keep serving
+  // its own frontend without accidentally using an incompatible local file.
+  if (!/^assets\/.*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$/.test(path)) return null;
+  try {
+    if (!bundledAssets) {
+      bundledAssets = fetch(new URL('./bundled-dsh/manifest.json', self.registration.scope))
+        .then(response => response.ok ? response.json() : null)
+        .then(manifest => new Set(Array.isArray(manifest?.assets) ? manifest.assets : []));
+    }
+    if (!(await bundledAssets).has(path)) return null;
+    const response = await fetch(new URL(`./bundled-dsh/${path}`, self.registration.scope));
+    return response.ok ? response : null;
+  } catch {
+    bundledAssets = null;
+    return null;
+  }
+}
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   const marker = '/dsh/'; const index = url.pathname.indexOf(marker);
   if (url.origin !== self.location.origin || index < 0) return;
   event.respondWith((async () => {
+    if (event.request.method === 'GET') {
+      const local = await findBundledAsset(url.pathname.slice(index + marker.length));
+      if (local) return local;
+    }
     const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const client = clients.find(c => !new URL(c.url).pathname.includes(marker));
     if (!client) return new Response('Relay client unavailable', { status: 503 });

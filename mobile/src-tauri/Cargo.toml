@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-dsh-mobile"
-version = "0.3.2"
+version = "0.3.3"
 description = "Antigravity DSH mobile client"
 authors = ["Antigravity DSH contributors"]
 license = "MIT"

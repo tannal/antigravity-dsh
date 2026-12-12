@@ -13,3 +13,6 @@ android/local.properties
 
 mobile/**/target/
 mobile/src-tauri/gen/
+
+# Generated from the pinned DSH frontend during Android builds.
+mobile/ui/bundled-dsh/
