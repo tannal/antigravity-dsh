@@ -5,8 +5,47 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { startRelayServer } from '../../src/relay.mjs';
-import { startRemoteDaemon } from '../../src/daemon.mjs';
+import { handleTunneledHttpRequest, startRemoteDaemon } from '../../src/daemon.mjs';
+import { createServer } from 'node:http';
+import { gunzipSync } from 'node:zlib';
 import { RelayClient } from '../ui/relay.js';
+
+test('large responses do not queue all chunks ahead of other requests', { timeout: 10000 }, async () => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    res.end(req.url === '/large' ? Buffer.alloc(1024 * 1024, 97) : 'small');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const order = [];
+  let active = 0;
+  let maxActive = 0;
+  let firstChunk;
+  const started = new Promise(resolve => { firstChunk = resolve; });
+  const transport = {
+    readyState: WebSocket.OPEN,
+    async send(data) {
+      const msg = JSON.parse(data);
+      active++;
+      maxActive = Math.max(maxActive, active);
+      order.push(`${msg.reqId}:${msg.type}`);
+      if (msg.reqId === 'large' && msg.type === 'res_chunk') firstChunk();
+      await new Promise(resolve => setTimeout(resolve, 8));
+      active--;
+    },
+  };
+  const dsh = { origin: `http://127.0.0.1:${server.address().port}` };
+  try {
+    const large = handleTunneledHttpRequest(transport, dsh, { reqId: 'large', method: 'GET', path: '/large' });
+    await started;
+    const small = handleTunneledHttpRequest(transport, dsh, { reqId: 'small', method: 'GET', path: '/small' });
+    await Promise.all([large, small]);
+    assert.ok(order.indexOf('small:res_head') < order.indexOf('large:res_end'));
+    assert.ok(maxActive <= 2, `each request should have at most one send in flight, saw ${maxActive}`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
 
 test('mobile client fetches actual DSH UI via Node relay and daemon', { timeout: 30000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agy-mobile-test-'));
@@ -22,7 +61,17 @@ test('mobile client fetches actual DSH UI via Node relay and daemon', { timeout:
     assert.ok(nodes.some(node => node.id === 'mobile-node'));
     const response = await client.request('mobile-node', '/');
     assert.equal(response.status, 200);
-    assert.match(await response.body.text(), /<html/i);
+    const html = await response.body.text();
+    assert.match(html, /<html/i);
+    const asset = html.match(/(?:src|href)=["'](?:\.\/|\/)?(assets\/[^"']+\.js)["']/)?.[1];
+    assert.ok(asset, 'DSH frontend exposes a JavaScript asset');
+    const original = await client.request('mobile-node', `/${asset}`);
+    const compressed = await client.request('mobile-node', `/${asset}`, { headers: { 'x-agy-accept-encoding': 'gzip' } });
+    const originalBytes = Buffer.from(await original.body.arrayBuffer());
+    const compressedBytes = Buffer.from(await compressed.body.arrayBuffer());
+    assert.equal(compressed.headers['x-agy-content-encoding'], 'gzip');
+    assert.deepEqual(gunzipSync(compressedBytes), originalBytes);
+    assert.ok(compressedBytes.length < originalBytes.length / 2, 'JavaScript should compress significantly');
     const channel = client.openSocket('mobile-node', '/api/remote.mux');
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('DSH WebSocket timed out')), 5000);

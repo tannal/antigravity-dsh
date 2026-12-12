@@ -214,15 +214,17 @@ function parseFlags(argv) {
 /**
  * Proxies one HTTP/SSE request over the outbound WebSocket Reverse Tunnel to local DSH.
  */
-async function handleTunneledHttpRequest(ws, dsh, msg) {
+export async function handleTunneledHttpRequest(ws, dsh, msg) {
   const { reqId, fromHubId, method, path: reqPath, headers: inHeaders, bodyBase64 } = msg;
   const routeExtra = fromHubId ? { toHubId: fromHubId } : {};
   const targetUrl = `${dsh.origin}${reqPath}`;
   const reqHeaders = new Headers();
+  const acceptsRelayGzip = Object.entries(inHeaders || {}).some(([key, value]) =>
+    key.toLowerCase() === 'x-agy-accept-encoding' && value === 'gzip');
 
   for (const [k, v] of Object.entries(inHeaders || {})) {
     const low = k.toLowerCase();
-    if (['host', 'connection', 'content-length', 'accept-encoding', 'cookie', 'origin', 'referer'].includes(low)) {
+    if (['host', 'connection', 'content-length', 'accept-encoding', 'cookie', 'origin', 'referer', 'x-agy-accept-encoding'].includes(low)) {
       continue;
     }
     if (typeof v === 'string') reqHeaders.set(k, v);
@@ -232,6 +234,16 @@ async function handleTunneledHttpRequest(ws, dsh, msg) {
 
   const ac = new AbortController();
   const bodyBuf = bodyBase64 ? Buffer.from(bodyBase64, 'base64') : undefined;
+  // The encrypted transport returns a promise; a native ws socket signals
+  // completion through a callback instead. Await either form to avoid queuing
+  // an entire large response ahead of other requests.
+  const send = (message) => {
+    const data = JSON.stringify(message);
+    if (ws instanceof WebSocket) {
+      return new Promise((resolve, reject) => ws.send(data, error => error ? reject(error) : resolve()));
+    }
+    return ws.send(data);
+  };
 
   try {
     const res = await fetch(targetUrl, {
@@ -249,13 +261,19 @@ async function handleTunneledHttpRequest(ws, dsh, msg) {
         resHeaders[key] = val;
       }
     });
+    // Compress only versioned frontend assets, and only for clients that
+    // explicitly advertise support. The relay still sees opaque E2EE frames.
+    const compress = acceptsRelayGzip && typeof CompressionStream === 'function' &&
+      method === 'GET' && res.status === 200 && res.body &&
+      /^\/assets\/[^?]+\.(?:js|css)(?:\?|$)/.test(reqPath);
+    if (compress) resHeaders['x-agy-content-encoding'] = 'gzip';
 
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'res_head', reqId, ...routeExtra, status: res.status, headers: resHeaders }));
+      await send({ type: 'res_head', reqId, ...routeExtra, status: res.status, headers: resHeaders });
     }
 
     if (res.body) {
-      const reader = res.body.getReader();
+      const reader = (compress ? res.body.pipeThrough(new CompressionStream('gzip')) : res.body).getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -263,23 +281,23 @@ async function handleTunneledHttpRequest(ws, dsh, msg) {
           ac.abort();
           break;
         }
-        ws.send(
-          JSON.stringify({
+        await send(
+          {
             type: 'res_chunk',
             reqId,
             ...routeExtra,
             chunk: Buffer.from(value).toString('base64'),
-          }),
+          },
         );
       }
     }
 
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'res_end', reqId, ...routeExtra }));
+      await send({ type: 'res_end', reqId, ...routeExtra });
     }
   } catch (err) {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'res_error', reqId, ...routeExtra, error: String(err) }));
+      await send({ type: 'res_error', reqId, ...routeExtra, error: String(err) });
     }
   }
 }
@@ -529,13 +547,21 @@ export async function startRemoteDaemon(rawOpts = {}) {
           return;
         }
         const { toHubId: _drop, ...cleanInner } = innerObj;
-        session.sendChain = session.sendChain
+        const next = session.sendChain
           .then(async () => {
             if (ws.readyState !== WebSocket.OPEN) return;
             const env = await encryptEnvelope(session, 'd2h', cleanInner);
-            ws.send(JSON.stringify({ type: 'e2ee', toHubId: fromHubId, ...env }));
-          })
-          .catch(() => {});
+            await new Promise((resolve, reject) => {
+              ws.send(JSON.stringify({ type: 'e2ee', toHubId: fromHubId, ...env }), (error) => {
+                if (error) reject(error);
+                else resolve();
+              });
+            });
+          });
+        // HTTP streams await this promise before reading the next chunk. This
+        // bounds the queue and lets other requests enqueue their response heads.
+        session.sendChain = next.catch(() => {});
+        return session.sendChain;
       },
     });
 

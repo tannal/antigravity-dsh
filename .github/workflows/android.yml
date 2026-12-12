@@ -38,7 +38,7 @@ jobs:
           npm install --no-package-lock --ignore-scripts
           npm ci --prefix mobile --ignore-scripts
       - name: Test Relay client
-        run: node --test mobile/tests/relay.test.mjs
+        run: node --test mobile/tests/*.test.mjs
       - name: Verify tag matches app version
         if: startsWith(github.ref, 'refs/tags/android-v')
         env:
@@ -81,4 +81,4 @@ jobs:
         run: |
           gh release create "$TAG" dist/* --verify-tag --prerelease \
             --title "Android ${TAG#android-v} preview" \
-            --notes 'Experimental Tauri client. Connect to your existing Relay with URL, fleet and token. WS is unencrypted: use a protected VPN or WSS. Debug signatures may change between builds; upgrading may require uninstalling. Real API calls and all DSH features are not yet verified.'
+            --notes 'Experimental Tauri client. Connect to your Relay with URL, fleet and token. Debug signing keys may change between builds; an existing installation may need to be removed before updating. Relay traffic uses end-to-end encryption when supported by both peers; use WSS or a protected network for transport security.'

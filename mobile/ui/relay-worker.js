@@ -15,16 +15,25 @@ self.addEventListener('fetch', event => {
     return await new Promise(resolve => {
       const channel = new MessageChannel();
       let controller, htmlChunks = null, headers, status, started = false;
-      const timer = setTimeout(() => { if (!started) { started = true; resolve(new Response('Relay request timed out', {status: 504})); } }, 30000);
+      const startedAt = performance.now();
+      // Do not log the path, query string, headers, or body: they may contain
+      // workspace names and credentials. The category is enough for triage.
+      const category = url.pathname.includes('/assets/') ? 'asset' : url.pathname.includes('/api/') ? 'api' : 'document';
+      const timer = setTimeout(() => { if (!started) { console.warn('[relay]', 'timeout', category, Math.round(performance.now() - startedAt)); started = true; resolve(new Response('Relay request timed out', {status: 504})); channel.port1.close(); } }, 30000);
       channel.port1.onmessage = e => {
         const part = e.data;
         if (part.type === 'head') {
+          const elapsed = Math.round(performance.now() - startedAt);
+          if (elapsed >= 3000) console.warn('[relay]', 'slow-response-head', category, elapsed, part.status);
           headers = new Headers(part.headers); status = part.status;
+          const relayGzip = headers.get('x-agy-content-encoding') === 'gzip';
+          headers.delete('x-agy-content-encoding');
           headers.delete('content-encoding'); headers.delete('content-length');
           if ([204, 205, 304].includes(status)) { started = true; clearTimeout(timer); resolve(new Response(null, {status, headers})); }
           else if ((headers.get('content-type') || '').includes('text/html')) htmlChunks = [];
           else {
-            const stream = new ReadableStream({start(c) { controller = c; }});
+            const incoming = new ReadableStream({start(c) { controller = c; }});
+            const stream = relayGzip ? incoming.pipeThrough(new DecompressionStream('gzip')) : incoming;
             started = true; clearTimeout(timer); resolve(new Response(stream, {status, headers}));
           }
         } else if (part.type === 'chunk') {
@@ -44,7 +53,9 @@ self.addEventListener('fetch', event => {
           channel.port1.close();
         }
       };
-      client.postMessage({ type: 'relay-fetch', path: url.pathname.slice(index + marker.length - 1) + url.search, options: { method: request.method, headers: Object.fromEntries(request.headers), bodyBase64: btoa(raw) } }, [channel.port2]);
+      const relayHeaders = Object.fromEntries(request.headers);
+      if (request.method === 'GET' && category === 'asset' && typeof DecompressionStream === 'function') relayHeaders['x-agy-accept-encoding'] = 'gzip';
+      client.postMessage({ type: 'relay-fetch', path: url.pathname.slice(index + marker.length - 1) + url.search, options: { method: request.method, headers: relayHeaders, bodyBase64: btoa(raw) } }, [channel.port2]);
     });
   })());
 });
