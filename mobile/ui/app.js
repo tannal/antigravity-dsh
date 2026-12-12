@@ -1,8 +1,10 @@
+import { PluginCache } from './plugin-cache.js';
 import { RelayClient } from './relay.js';
 
 const client = new RelayClient();
 const $ = id => document.getElementById(id);
 let selectedNode = '';
+let plugins = new PluginCache();
 let registration;
 
 const storage = (() => { try { return window.localStorage; } catch { return null; } })();
@@ -32,6 +34,7 @@ function forgetConnection() {
   storage?.removeItem('relay-fleet');
   storage?.removeItem('relay-token');
   storage?.removeItem('relay-e2ee-key');
+  plugins = new PluginCache();
   client.disconnect();
   document.body.classList.remove('dsh-open');
   $('dsh').hidden = true;
@@ -85,6 +88,7 @@ async function connect({ auto = false } = {}) {
 
   $('status').textContent = '正在建立加密连接…';
   await ensureRelayWorker();
+  plugins = new PluginCache();
   await client.connect(server, fleet, token, e2eeKey);
   saveConnection({ server, fleet, token, e2eeKey });
   $('status').textContent = '🔒 已连接 Relay（E2EE），等待设备…';
@@ -124,6 +128,7 @@ client.addEventListener('peers', event => {
 });
 
 client.addEventListener('disconnected', () => {
+  plugins = new PluginCache();
   $('status').textContent = 'Relay 已断开，请重新连接';
   $('connection').hidden = false;
 });
@@ -140,7 +145,8 @@ $('open').onclick = () => {
 navigator.serviceWorker?.addEventListener('message', async event => {
   if (event.data?.type !== 'relay-fetch' || !event.ports[0]) return;
   try {
-    await client.request(selectedNode, event.data.path, event.data.options, part => event.ports[0].postMessage(part));
+    const { path, options } = event.data;
+    await plugins.request(client, selectedNode, path, options, part => event.ports[0].postMessage(part));
   } catch (err) {
     event.ports[0].postMessage({ type: 'error', error: err.message });
   }

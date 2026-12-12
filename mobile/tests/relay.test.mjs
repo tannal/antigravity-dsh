@@ -8,6 +8,7 @@ import { startRelayServer } from '../../src/relay.mjs';
 import { handleTunneledHttpRequest, startRemoteDaemon } from '../../src/daemon.mjs';
 import { createServer } from 'node:http';
 import { gunzipSync } from 'node:zlib';
+import { PluginCache } from '../ui/plugin-cache.js';
 import { RelayClient } from '../ui/relay.js';
 
 test('large responses do not queue all chunks ahead of other requests', { timeout: 10000 }, async () => {
@@ -72,6 +73,22 @@ test('mobile client fetches actual DSH UI via Node relay and daemon', { timeout:
     assert.equal(compressed.headers['x-agy-content-encoding'], 'gzip');
     assert.deepEqual(gunzipSync(compressedBytes), originalBytes);
     assert.ok(compressedBytes.length < originalBytes.length / 2, 'JavaScript should compress significantly');
+    const bundle = html.match(/(?:src|href)=["'](?:\.\/|\/)?(plugins\/\?\?[^"']+)["']/)?.[1];
+    assert.ok(bundle);
+    const path = '/' + bundle.replaceAll('&amp;', '&');
+    const cache = new PluginCache();
+    const options = { method: 'GET', headers: { 'x-agy-accept-encoding': 'gzip' } };
+    const first = [];
+    await cache.request(client, 'mobile-node', path, options, part => first.push(part));
+    assert.equal(first[0].headers['x-agy-content-encoding'], 'gzip');
+    const decoded = gunzipSync(Buffer.concat(first.filter(p => p.type === 'chunk').map(p => p.bytes)));
+    assert.ok(decoded.length > cache.size && cache.size > 0);
+    const before = client.nextId;
+    const replay = [];
+    await cache.request(client, 'mobile-node', path, options, part => replay.push(part));
+    assert.equal(client.nextId, before);
+    assert.deepEqual(replay, first);
+    await assert.rejects(cache.request(client, 'other', path, options, () => {}), /offline/);
     const channel = client.openSocket('mobile-node', '/api/remote.mux');
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('DSH WebSocket timed out')), 5000);

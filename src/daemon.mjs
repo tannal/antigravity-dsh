@@ -261,11 +261,13 @@ export async function handleTunneledHttpRequest(ws, dsh, msg) {
         resHeaders[key] = val;
       }
     });
-    // Compress only versioned frontend assets, and only for clients that
+    // Compress static frontend assets and revisioned DSH script bundles for clients that
     // explicitly advertise support. The relay still sees opaque E2EE frames.
     const compress = acceptsRelayGzip && typeof CompressionStream === 'function' &&
       method === 'GET' && res.status === 200 && res.body &&
-      /^\/assets\/[^?]+\.(?:js|css)(?:\?|$)/.test(reqPath);
+      (/^\/assets\/[^?]+\.(?:js|css)(?:\?|$)/.test(reqPath) ||
+        (/^\/plugins\/\?\?[^&]+\/client\.js&rev=[\w-]+$/.test(reqPath) &&
+          /^(text|application)\/javascript\b/i.test(resHeaders['content-type'] || '')));
     if (compress) resHeaders['x-agy-content-encoding'] = 'gzip';
 
     if (ws.readyState === WebSocket.OPEN) {

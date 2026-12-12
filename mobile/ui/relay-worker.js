@@ -41,7 +41,9 @@ self.addEventListener('fetch', event => {
       const startedAt = performance.now();
       // Do not log the path, query string, headers, or body: they may contain
       // workspace names and credentials. The category is enough for triage.
-      const category = url.pathname.includes('/assets/') ? 'asset' : url.pathname.includes('/api/') ? 'api' : 'document';
+      const path = url.pathname.slice(index + marker.length - 1) + url.search;
+      const category = /^\/plugins\/\?\?[^&]+\/client\.js&rev=[\w-]+$/.test(path) ? 'plugin' :
+        url.pathname.includes('/assets/') ? 'asset' : url.pathname.includes('/api/') ? 'api' : 'document';
       const timer = setTimeout(() => { if (!started) { console.warn('[relay]', 'timeout', category, Math.round(performance.now() - startedAt)); started = true; resolve(new Response('Relay request timed out', {status: 504})); channel.port1.close(); } }, 30000);
       channel.port1.onmessage = e => {
         const part = e.data;
@@ -77,8 +79,8 @@ self.addEventListener('fetch', event => {
         }
       };
       const relayHeaders = Object.fromEntries(request.headers);
-      if (request.method === 'GET' && category === 'asset' && typeof DecompressionStream === 'function') relayHeaders['x-agy-accept-encoding'] = 'gzip';
-      client.postMessage({ type: 'relay-fetch', path: url.pathname.slice(index + marker.length - 1) + url.search, options: { method: request.method, headers: relayHeaders, bodyBase64: btoa(raw) } }, [channel.port2]);
+      if (request.method === 'GET' && (category === 'asset' || category === 'plugin') && typeof DecompressionStream === 'function') relayHeaders['x-agy-accept-encoding'] = 'gzip';
+      client.postMessage({ type: 'relay-fetch', path, options: { method: request.method, headers: relayHeaders, bodyBase64: btoa(raw) } }, [channel.port2]);
     });
   })());
 });
