@@ -12,6 +12,24 @@ import {
   verifyEphemeralPub,
 } from './e2ee.js';
 
+// Narrow only DSH's default opening window. Older records remain available
+// through session/page, with the original cursor and jump semantics.
+function mobileHistoryWindow(data) {
+  if (typeof data !== 'string' || !data.includes('session/follow')) return data;
+  try {
+    const frame = JSON.parse(data);
+    const request = frame?.payload?.args?.request;
+    if (frame?.type === 'open' && frame.endpoint === 'session/follow' &&
+        request?.maxMessages === 500 && request.turnWindow?.minMessages === 50 &&
+        request.turnWindow.minTurns === 2 && request.beforeSeq == null) {
+      request.maxMessages = 16;
+      request.turnWindow = { ...request.turnWindow, minMessages: 8, minTurns: 1 };
+      return JSON.stringify(frame);
+    }
+  } catch { /* Forward unknown wire formats unchanged. */ }
+  return data;
+}
+
 export class RelayClient extends EventTarget {
   constructor(WebSocketClass = WebSocket) {
     super();
@@ -64,12 +82,23 @@ export class RelayClient extends EventTarget {
     const socket = new this.WebSocketClass(url.toString());
     this.socket = socket;
 
-    const handleInnerMessage = (msg) => {
+    const handleInnerMessage = async (msg, encrypted = false) => {
       const channel = this.channels.get(msg.wsId);
       if (channel) {
         if (msg.type === 'ws_opened') channel.dispatchEvent(new Event('open'));
         else if (msg.type === 'ws_msg') {
-          const bytes = fromBase64(msg.dataBase64 || '');
+          let bytes = fromBase64(msg.dataBase64 || '');
+          if (msg.encoding === 'gzip' && encrypted) {
+            try {
+              const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+              bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+            } catch {
+              channel.close();
+              channel.dispatchEvent(new Event('error'));
+              return;
+            }
+            if (this.channels.get(msg.wsId) !== channel) return;
+          }
           channel.dispatchEvent(
             new MessageEvent('message', {
               data: msg.isBinary ? bytes.buffer : new TextDecoder().decode(bytes),
@@ -222,7 +251,7 @@ export class RelayClient extends EventTarget {
               session.recvChain = session.recvChain
                 .then(async () => {
                   const inner = await decryptEnvelope(session, 'd2h', msg);
-                  handleInnerMessage(inner);
+                  await handleInnerMessage(inner, true);
                 })
                 .catch(() => {});
             })
@@ -230,7 +259,7 @@ export class RelayClient extends EventTarget {
           return;
         }
 
-        handleInnerMessage(msg);
+        void handleInnerMessage(msg).catch(() => {});
       };
 
       socket.onclose = (ev) => {
@@ -327,13 +356,15 @@ export class RelayClient extends EventTarget {
       this._sendToNode(node, { type, wsId, ...extra }).catch(() => {
         channel.dispatchEvent(new Event('error'));
       });
+    const mux = path === '/api/remote.mux';
+    const acceptGzip = mux && !!this.peers.get(node)?.e2eePub && typeof DecompressionStream === 'function';
     let sendQueue = Promise.resolve();
     channel.send = (data) => {
       sendQueue = sendQueue
         .then(async () => {
           const bytes =
             typeof data === 'string'
-              ? new TextEncoder().encode(data)
+              ? new TextEncoder().encode(mux ? mobileHistoryWindow(data) : data)
               : data instanceof Blob
                 ? new Uint8Array(await data.arrayBuffer())
                 : new Uint8Array(data);
@@ -346,7 +377,7 @@ export class RelayClient extends EventTarget {
       this.channels.delete(wsId);
     };
     this.channels.set(wsId, channel);
-    void sendMessage('ws_open', { path, protocols });
+    void sendMessage('ws_open', { path, protocols, acceptGzip });
     return channel;
   }
 

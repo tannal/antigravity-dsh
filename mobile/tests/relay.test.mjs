@@ -95,6 +95,22 @@ test('mobile client fetches actual DSH UI via Node relay and daemon', { timeout:
       channel.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
       channel.addEventListener('error', () => { clearTimeout(timer); reject(new Error('DSH WebSocket error')); }, { once: true });
     });
+    // A large echoed correlation ID forces a compressed opening frame. A
+    // second small frame must not overtake asynchronous decompression.
+    const ids = ['x'.repeat(4096), 'short'];
+    const frames = [];
+    const delivered = new Promise((resolve, reject) => {
+      channel.addEventListener('message', e => {
+        frames.push(JSON.parse(e.data));
+        if (frames.length === ids.length) resolve();
+      });
+      channel.addEventListener('error', () => reject(new Error('mux decoding failed')));
+    });
+    for (const streamId of ids) {
+      channel.send(JSON.stringify({ type: 'open', streamId, endpoint: '$events', payload: { args: {} } }));
+    }
+    await delivered;
+    assert.deepEqual(frames.map(f => f.streamId), ids);
     channel.close();
   } finally { client.disconnect(); if (daemon) await daemon.stop(); await relay.stop(); await rm(dir, { recursive: true, force: true }); }
 });
@@ -137,4 +153,22 @@ test('mobile adapter relays bidirectional WebSocket messages', { timeout: 10000 
     const received = new Promise((resolve, reject) => { channel.addEventListener('open', () => channel.send('hello'), {once:true}); channel.addEventListener('message', e => resolve(e.data), {once:true}); channel.addEventListener('error', () => reject(new Error('channel failed')), {once:true}); });
     assert.equal(await received, 'hello'); channel.close();
   } finally { client.disconnect(); daemon.close(); await relay.stop(); }
+});
+
+test('mobile narrows only ordinary initial session follows', async () => {
+  const client = new RelayClient(WebSocket);
+  client.socket = { readyState: 1 };
+  const sent = [];
+  client._sendToNode = async (_, msg) => {
+    if (msg.type === 'ws_msg') sent.push(JSON.parse(Buffer.from(msg.dataBase64, 'base64')));
+  };
+  const open = (fields = {}) => ({
+    type: 'open', endpoint: 'session/follow', streamId: '1',
+    payload: { args: { request: { maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 }, ...fields } } },
+  });
+  const mux = client.openSocket('mock', '/api/remote.mux');
+  const originals = [open({ beforeSeq: 45 }), open({ maxMessages: 90 }), { ...open(), endpoint: 'other' }];
+  for (const frame of [open(), ...originals]) mux.send(JSON.stringify(frame));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, [open({ maxMessages: 16, turnWindow: { minMessages: 8, minTurns: 1 } }), ...originals]);
 });

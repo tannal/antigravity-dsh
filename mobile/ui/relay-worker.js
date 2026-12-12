@@ -79,7 +79,9 @@ self.addEventListener('fetch', event => {
         }
       };
       const relayHeaders = Object.fromEntries(request.headers);
-      if (request.method === 'GET' && (category === 'asset' || category === 'plugin') && typeof DecompressionStream === 'function') relayHeaders['x-agy-accept-encoding'] = 'gzip';
+      const compressible = (request.method === 'GET' && (category === 'asset' || category === 'plugin')) ||
+        (request.method === 'POST' && path === '/api/session/page');
+      if (compressible && typeof DecompressionStream === 'function') relayHeaders['x-agy-accept-encoding'] = 'gzip';
       client.postMessage({ type: 'relay-fetch', path, options: { method: request.method, headers: relayHeaders, bodyBase64: btoa(raw) } }, [channel.port2]);
     });
   })());

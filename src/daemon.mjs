@@ -18,6 +18,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
+import { gzipSync } from 'node:zlib';
 import WebSocket, { WebSocketServer } from 'ws';
 import { collectMachineTelemetry, startLocalDshEngine } from './dsh-runner.mjs';
 import {
@@ -47,6 +48,7 @@ function createTunneledWsManager(dsh) {
       const headers = { origin: dsh.origin };
       if (dsh.cookie) headers.cookie = dsh.cookie;
 
+      const gzipMux = msg.acceptGzip === true && msg.path === '/api/remote.mux';
       const upstream = new WebSocket(targetUrl, msg.protocols || undefined, { headers });
       const entry = { upstream, pending: [] };
       sessions.set(key, entry);
@@ -66,13 +68,19 @@ function createTunneledWsManager(dsh) {
       upstream.on('message', (data, isBinary) => {
         if (ctrlWs.readyState !== WebSocket.OPEN) return;
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        // Compress individual snapshots before base64 and encryption. Bound synchronous
+        // work and keep small live updates in their original order.
+        const compressed = gzipMux && buf.length >= 2048 && buf.length <= 4 * 1024 * 1024
+          ? gzipSync(buf, { level: 1 }) : null;
+        const useGzip = compressed && compressed.length + 32 < buf.length;
         ctrlWs.send(
           JSON.stringify({
             type: 'ws_msg',
+            ...(useGzip ? { encoding: 'gzip' } : {}),
             wsId: msg.wsId,
             ...routeExtra,
             isBinary: Boolean(isBinary),
-            dataBase64: buf.toString('base64'),
+            dataBase64: (useGzip ? compressed : buf).toString('base64'),
           }),
         );
       });
@@ -261,13 +269,14 @@ export async function handleTunneledHttpRequest(ws, dsh, msg) {
         resHeaders[key] = val;
       }
     });
-    // Compress static frontend assets and revisioned DSH script bundles for clients that
-    // explicitly advertise support. The relay still sees opaque E2EE frames.
+    // Only negotiated static assets and paged session history, never live SSE.
     const compress = acceptsRelayGzip && typeof CompressionStream === 'function' &&
-      method === 'GET' && res.status === 200 && res.body &&
-      (/^\/assets\/[^?]+\.(?:js|css)(?:\?|$)/.test(reqPath) ||
+      res.status === 200 && res.body && (
+      (method === 'POST' && reqPath === '/api/session/page' &&
+        /^application\/json\b/i.test(resHeaders['content-type'] || '')) ||
+      (method === 'GET' && (/^\/assets\/[^?]+\.(?:js|css)(?:\?|$)/.test(reqPath) ||
         (/^\/plugins\/\?\?[^&]+\/client\.js&rev=[\w-]+$/.test(reqPath) &&
-          /^(text|application)\/javascript\b/i.test(resHeaders['content-type'] || '')));
+          /^(text|application)\/javascript\b/i.test(resHeaders['content-type'] || '')))));
     if (compress) resHeaders['x-agy-content-encoding'] = 'gzip';
 
     if (ws.readyState === WebSocket.OPEN) {
