@@ -2,42 +2,50 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f7f7f6">
   <title>Antigravity DSH</title>
   <style>
-    body{margin:0;font:16px system-ui;background:#111827;color:#eee;min-height:100dvh}
-    header,form{padding:8px 12px}
-    header{padding-top:max(12px,env(safe-area-inset-top));display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-    input,button,select{font:inherit;padding:9px;margin:4px}
-    input{width:90%}
-    iframe{width:100%;height:calc(100dvh - 130px);background:white;border:0}
-    body.dsh-open #status,body.dsh-open #devices{display:none}
-    #status{color:#fbbf24}
-    #hint{color:#9ca3af;font-size:13px;padding:0 16px;margin:0}
-    #warning{color:#34d399;font-size:13px;padding:0 16px;margin:0 0 6px}
+    :root{font-family:system-ui,-apple-system,"Noto Sans SC",sans-serif;color:#181818;background:#f7f7f6;color-scheme:light}
+    *{box-sizing:border-box} body{margin:0;min-height:100dvh} button,input,select{font:inherit} button{cursor:pointer}
+    header{padding:max(14px,env(safe-area-inset-top)) 20px 12px;display:flex;align-items:center;gap:12px}
+    header b{flex:1;font-size:19px;letter-spacing:-.03em} .brand-mark{width:37px;height:37px;display:grid;place-items:center;border-radius:13px;background:#202124;color:#fff;font-weight:700}
+    .header-action{border:0;border-radius:999px;background:#fff;color:#222;min-height:42px;padding:0 15px;box-shadow:0 1px 6px #0000000b}
+    main{max-width:720px;margin:auto} .intro{padding:30px 24px 12px}.eyebrow{font-size:13px;color:#7c7c7c}.intro h1{margin:8px 0;font-size:27px;letter-spacing:-.04em}.intro p{color:#777;margin:0;line-height:1.5}
+    form{margin:20px 16px 12px;padding:20px;background:#fff;border-radius:22px;box-shadow:0 3px 18px #00000008} label{display:block;color:#666;font-size:13px;margin:0 0 16px}
+    input,select{display:block;width:100%;height:48px;margin-top:7px;border:1px solid #e7e7e7;border-radius:13px;background:#f8f8f8;padding:0 13px;color:#222;outline:none}
+    input:focus,select:focus{border-color:#8a8a8a;background:#fff} input::placeholder{color:#aaa}
+    .connect-button{width:100%;min-height:49px;border:0;border-radius:14px;background:#202124;color:#fff;font-weight:600}
+    #hint{font-size:12px;color:#999;margin:14px 0 0;line-height:1.5} #status{margin:12px 24px;color:#777;font-size:13px}
+    #warning{color:#447c58;font-size:12px;padding:0 24px;margin:0 0 8px;line-height:1.5}
+    #devices{margin:10px 16px;padding:16px;background:#fff;border-radius:20px;display:flex;gap:10px;align-items:end} #devices label{flex:1;margin:0} #devices select{margin-top:6px}
+    #open{border:0;border-radius:13px;background:#202124;color:#fff;padding:0 18px;height:48px;white-space:nowrap}
+    iframe{display:block;width:100%;height:calc(100dvh - 75px - env(safe-area-inset-top));background:white;border:0} iframe[hidden],form[hidden],#warning[hidden]{display:none}
+    body.dsh-open .intro,body.dsh-open #status,body.dsh-open #devices{display:none} body.dsh-open header{padding-bottom:10px} body.dsh-open main{max-width:none}
   </style>
 </head>
 <body>
   <header>
+    <span class="brand-mark" aria-hidden="true">A</span>
     <b>Antigravity DSH</b>
-    <button id="settings" type="button">连接设置</button>
-    <button id="forget" type="button">清除</button>
+    <button class="header-action" id="settings" type="button">设置</button>
+    <button class="header-action" id="forget" type="button">清除</button>
   </header>
-  <p id="warning" hidden>🔒 端到端加密（E2EE · ECDH P-256 + AES-256-GCM）与挑战-响应鉴权已启用。</p>
-  <form id="connection">
-    <label>Relay 地址<input id="server" placeholder="ws://服务器:8788 或 wss://域名" required autocomplete="off"></label>
-    <label>Fleet<input id="fleet" value="default" required autocomplete="off"></label>
-    <label>Relay Token<input id="token" type="password" required autocomplete="off"></label>
-    <label>E2EE 独立密钥（可选，默认复用 Token）<input id="e2eeKey" type="password" placeholder="留空默认复用 Token；单独设置可使云中继也无法解密" autocomplete="off"></label>
-    <button type="submit">连接</button>
-    <p id="hint">连接信息保存在本机应用私有目录，下次启动自动填入。</p>
-  </form>
-  <p id="status" aria-live="polite">请输入 Relay 地址</p>
-  <div id="devices">
-    <select id="nodes" aria-label="设备"></select>
-    <button id="open" type="button">打开 DSH</button>
-  </div>
-  <iframe id="dsh" title="DSH" hidden></iframe>
+  <main>
+    <section class="intro"><span class="eyebrow">你的远程工作空间</span><h1>连接到你的设备</h1><p>打开工作空间，继续你的项目与对话。</p></section>
+    <p id="warning" hidden>连接安全状态取决于所选设备及其配置。</p>
+    <form id="connection">
+      <label>Relay 地址<input id="server" placeholder="ws://服务器:8788 或 wss://域名" required autocomplete="off"></label>
+      <label>Fleet<input id="fleet" value="default" required autocomplete="off"></label>
+      <label>Relay Token<input id="token" type="password" required autocomplete="off"></label>
+      <label>E2EE 独立密钥（可选）<input id="e2eeKey" type="password" placeholder="留空时使用 Relay Token" autocomplete="off"></label>
+      <button class="connect-button" type="submit">连接</button>
+      <p id="hint">连接信息保存在本机应用私有目录，下次启动自动填入。</p>
+    </form>
+    <p id="status" aria-live="polite">请输入 Relay 地址</p>
+    <div id="devices"><label>设备<select id="nodes" aria-label="设备"></select></label><button id="open" type="button">打开 DSH</button></div>
+    <iframe id="dsh" title="DSH" hidden></iframe>
+  </main>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
