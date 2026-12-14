@@ -1,0 +1,141 @@
+name: DSH upgrade bot
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Target @deepseek-ai/dsh version (empty = npm dist-tags.latest)'
+        required: false
+        default: ''
+      auto_merge:
+        description: 'Enable auto-merge when tests pass'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: dsh-upgrade-bot
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Resolve target
+        id: target
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          current=$(node -p "require('./package.json').dependencies['@deepseek-ai/dsh']")
+          wanted="${INPUT_VERSION:-}"
+          if [ -z "$wanted" ]; then
+            wanted=$(npm view @deepseek-ai/dsh dist-tags.latest)
+          fi
+          echo "current=$current"
+          echo "wanted=$wanted"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          if [ "$current" = "$wanted" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already on @deepseek-ai/dsh@$current." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "version=$wanted" >> "$GITHUB_OUTPUT"
+            echo "Target: $current -> $wanted" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check for existing PR
+        if: steps.target.outputs.changed == 'true'
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "chore/dsh-$VERSION" --state open --json number --jq 'length')
+          if [ "$count" != "0" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "PR already open for $VERSION." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install candidate DSH
+        if: steps.target.outputs.changed == 'true' && steps.existing.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install "@deepseek-ai/dsh@$VERSION" --save-exact --ignore-scripts --no-audit --no-fund
+          npm run prepare:dsh --prefix mobile
+
+      - name: Run tests
+        if: steps.target.outputs.changed == 'true' && steps.existing.outputs.exists != 'true'
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          node --test mobile/tests/*.test.mjs 2>&1 | tee "$RUNNER_TEMP/mobile-tests.log"
+          npm test 2>&1 | tee "$RUNNER_TEMP/smoke-tests.log"
+
+      - name: Report failed upgrade
+        if: steps.target.outputs.changed == 'true' && steps.existing.outputs.exists != 'true' && steps.tests.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="DSH upgrade to $VERSION failed tests"
+          body=$(printf 'Automated DSH upgrade bot failed tests for `@deepseek-ai/dsh@%s`.\n\n### Mobile tests\n```\n%s\n```\n\n### Smoke tests\n```\n%s\n```\n' "$VERSION" "$(tail -80 "$RUNNER_TEMP/mobile-tests.log" 2>/dev/null || true)" "$(tail -80 "$RUNNER_TEMP/smoke-tests.log" 2>/dev/null || true)")
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+          exit 1
+
+      - name: Open upgrade PR
+        if: steps.target.outputs.changed == 'true' && steps.existing.outputs.exists != 'true' && steps.tests.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+          CURRENT: ${{ steps.target.outputs.current }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="chore/dsh-$VERSION"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$branch"
+          git add package.json package-lock.json
+          if git diff --cached --quiet; then
+            echo "No dependency diff after install." >&2
+            exit 1
+          fi
+          git commit -m "chore(deps): upgrade @deepseek-ai/dsh to $VERSION"
+          git push --force origin "$branch"
+          body=$(printf 'Automated upgrade of `@deepseek-ai/dsh` from `%s` to `%s`.\n\nVerified in this workflow:\n- `node --test mobile/tests/*.test.mjs`\n- `npm test`\n- `npm run prepare:dsh --prefix mobile` (new DSH frontend assets)\n\nThis PR triggers the Android workflow. Please review the DSH release notes and do a device smoke test of the DSH UI before merging.\n' "$CURRENT" "$VERSION")
+          pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "chore(deps): upgrade @deepseek-ai/dsh to $VERSION" --body "$body")
+          echo "$pr" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ inputs.auto_merge }}" = "true" ]; then
+            gh pr merge --repo "$GITHUB_REPOSITORY" --auto --squash "$branch"
+          fi
