@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@antigravity-oss/ui-brand-antigravity": "file:./packages/ui-brand-antigravity",
-    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
     "ws": "^8.18.0"
   },
   "license": "MIT"
