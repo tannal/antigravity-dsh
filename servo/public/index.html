@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<title>Antigravity · Servo</title>
+<style>
+*{box-sizing:border-box}
+html body{margin:0;background:#f6f7fa;color:#20273b;font:15px "DejaVu Sans",sans-serif;height:100vh;display:flex;flex-direction:column}
+header,main,footer,.row{display:flex;align-items:center}
+header{background:white;border-bottom:1px solid #e2e5ef;padding:18px 5%;gap:14px}
+b{font-size:17px}header small{margin-left:auto;font:13px monospace}
+.brand{font-weight:bold;background:#3456c8;color:white;border-radius:10px;padding:9px 12px}
+main{flex:1;overflow:auto;min-height:0;flex-direction:column}
+section,footer{width:90%;max-width:790px}
+section{padding:30px 0 12px}
+h1{letter-spacing:-1px;font-size:29px;margin:0 0 8px}
+.muted{color:#64728b;font-size:14px;line-height:1.6}
+.user{margin:18px 0 14px auto;background:#e1e9ff;padding:14px 20px;border-radius:17px 17px 3px 17px;width:fit-content;max-width:80%;overflow-wrap:anywhere}
+.tool,.result{display:inline-block;font:13px monospace;margin:4px 0;padding:7px 12px;background:#e5e9f0;border-radius:6px 0 0 6px}
+.result{background:#d9f1e9;color:#155945;border-radius:0 6px 6px 0}
+.answer{font-size:17px;line-height:1.6;margin:10px 0 25px}
+.error{color:#993c2e}
+footer{margin:0 auto;flex-direction:column;align-items:stretch;gap:12px;padding:16px 0 22px}
+.row{gap:9px}
+button,input{font:inherit;border-radius:10px;border:1px solid #dae0eb;background:white;color:#40537a;padding:10px 15px}
+button{cursor:pointer}button:hover{background:#ebf0ff}button:disabled{opacity:.6}
+.compose{background:white;border-radius:16px;padding:9px;border:1px solid #c6d2eb}
+input{flex:1;border:0;outline:none;color:#23304a;min-width:0}
+#send{background:#3456c8;color:white;padding:12px 24px}
+.answer{white-space:pre-wrap;overflow-wrap:anywhere}#stop{color:#953d36}#stop[hidden]{display:none}
+</style>
+<header><span class="brand">DSH</span><b>Antigravity</b><span class="muted">/ Servo Wasm</span><small id="session">New session</small></header>
+<main><section><h1>Launch brief</h1>
+<div class="muted">Local DeepSeek Harness · Read-only workspace · {{MODEL}}</div>
+<div id="thread" role="log"></div></section></main>
+<footer><div class="row"><button id="budget">Check remaining budget</button><button id="color">Find launch color</button></div>
+<div class="row compose"><input id="prompt" maxlength="1000" placeholder="Ask about the budget or color in brief.md" aria-label="Message"><button id="stop" hidden>Stop</button><button id="send">Send</button></div>
+<div class="muted">{{NOTICE}}</div></footer>
+<script type="wasm-component" src="chat.wasm"></script></html>

@@ -8,6 +8,9 @@
     "agy": "./bin/antigravity.mjs"
   },
   "scripts": {
+    "servo": "node servo/launch.mjs",
+    "servo:build": "cd servo && ./build.sh",
+    "servo:test": "node --test servo/bridge.test.mjs",
     "start": "node ./bin/antigravity.mjs hub",
     "dev": "node ./bin/antigravity.mjs hub --port 3000",
     "daemon": "node ./bin/antigravity.mjs daemon",
